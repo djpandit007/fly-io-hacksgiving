@@ -1,8 +1,13 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app import agent, db, ledger, users, wrapped
+
+
+def utc_today():
+    """The UTC day, the day every stored timestamp is in, whatever the machine's zone."""
+    return datetime.now(UTC).date()
 
 
 @pytest.fixture
@@ -39,14 +44,25 @@ async def test_stats_count_only_the_members_own_year(conn):
     add_change(conn, ids["Beta"], "Old", "fees", 3.0, days_ago=400)        # more than a year ago
     add_change(conn, ids["Beta"], "Cosmetic", "fees", 3.0, material=0.2)   # not material
     add_change(conn, ids["Gamma"], "Theirs", "renewal", 3.0)               # B's service
-    ledger.add(conn, a.id, "Opt out: Acme", date.today() + timedelta(days=20), "opt_out")
+    ledger.add(conn, a.id, "Opt out: Acme", utc_today() + timedelta(days=20), "opt_out")
     s = wrapped.stats(conn, a)
-    assert (s.year, s.services, s.documents, s.words, s.hours) == (date.today().year, 2, 2, 28_560, 2.0)
+    assert (s.year, s.services, s.documents, s.words, s.hours) == (utc_today().year, 2, 2, 28_560, 2.0)
     assert (s.changes, s.top, s.deadlines) == (4, [("arbitration", 2), ("data", 1)], 1)
     assert (s.harshest, s.comparison) == ("Acme · Disputes", "")
 
 
 async def test_stats_for_a_member_who_watches_nothing(conn):
     await seeded(conn)
-    c =users.join_member(conn, "join-code", chat_id=3, name="C")
-    assert wrapped.stats(conn, c) == wrapped.WrappedStats(year=date.today().year)
+    c = users.join_member(conn, "join-code", chat_id=3, name="C")
+    assert wrapped.stats(conn, c) == wrapped.WrappedStats(year=utc_today().year)
+
+
+async def test_stats_default_to_the_utc_day(conn, monkeypatch):
+    a, _b, _ids = await seeded(conn)
+    # 00:30 UTC on New Year's Day: still the old year in any zone west of UTC
+    monkeypatch.setattr(wrapped, "_clock", lambda: datetime(2031, 1, 1, 0, 30, tzinfo=UTC))
+    conn.execute(
+        "INSERT INTO ledger (user_id, title, due_on, kind, created_at) VALUES (?, 'Opt out: Acme', '2031-02-01', 'opt_out', ?)",
+        (a.id, "2031-01-01T00:10:00+00:00"))
+    s = wrapped.stats(conn, a)
+    assert (s.year, s.deadlines) == (2031, 1)

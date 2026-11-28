@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from pydantic import BaseModel
 
@@ -17,6 +17,10 @@ from app.config import settings
 from app.db import User
 
 WPM = 238  # average adult silent reading speed, words per minute
+
+
+def _clock() -> datetime:  # a seam, so tests can fix the moment
+    return datetime.now(UTC)
 
 
 class WrappedStats(BaseModel):
@@ -33,8 +37,9 @@ class WrappedStats(BaseModel):
 
 
 def stats(conn: sqlite3.Connection, user: User, today: date | None = None) -> WrappedStats:
-    """The member's numbers for the 365 days up to `today`."""
-    today = today or date.today()
+    """The member's numbers for the 365 days up to `today` (by default the UTC day, as every stored
+    timestamp is UTC)."""
+    today = today or _clock().date()
     since, until = (today - timedelta(days=365)).isoformat(), (today + timedelta(days=1)).isoformat()
     services = agent.services_for(conn, user.id)
     documents = words = 0
