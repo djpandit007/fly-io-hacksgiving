@@ -8,7 +8,7 @@ On entry: a 👀 reaction on their message and a "Thinking..." draft. While work
 current stage and is re-sent before Telegram drops it (~30 s), with the elapsed time once it runs long.
 If drafts are refused, Telegram's "typing…" status is repeated instead. On exit: 👌 (Telegram doesn't
 offer ✅ as a reaction) or 😢 when the work raised or set `w.failed`. Send the result *after* the block, so no refresh can
-redraw the draft after the reply.
+redraw the draft after the reply; work that must send from inside the block calls `w.quiet()` first.
 
 Progress is cosmetic: every Telegram error here is logged and ignored, never raised.
 """
@@ -64,6 +64,8 @@ class Working:
         self._lock = asyncio.Lock()
         self._dirty = False
         self._sender: asyncio.Task | None = None
+        self._keeper: asyncio.Task | None = None  # the refresh loop, set by `working`
+        self._quiet = False
 
     def text(self) -> str:
         elapsed = int(time.monotonic() - self.started)
@@ -77,6 +79,8 @@ class Working:
         Updates are coalesced: one sender task at a time, which always ends having sent the newest text,
         so quick successive stages never race each other to Telegram or arrive out of order.
         """
+        if self._quiet:
+            return
         self.current = text
         self._dirty = True
         if self._sender is None or self._sender.done():
@@ -90,6 +94,8 @@ class Working:
     async def show(self) -> None:
         """Send the current text (or "typing…" once drafts have failed). One request in flight at a time."""
         async with self._lock:
+            if self._quiet:
+                return
             if self.drafts_ok:
                 if await _quiet(self.tg.draft(self.chat_id, self.draft_id, self.text()), "draft"):
                     return
@@ -100,6 +106,15 @@ class Working:
         while True:
             await asyncio.sleep(self.refresh if self.drafts_ok else self.typing_every)
             await self.show()
+
+    def quiet(self) -> None:
+        """Stop drawing the bubble: no more refreshes, no pending stage line, later stages ignored.
+
+        For work that sends its own messages from inside the block. Safe to call more than once."""
+        self._quiet = True
+        for task in (self._keeper, self._sender):
+            if task is not None:
+                task.cancel()
 
     async def stop(self) -> None:
         if self._sender is not None:
@@ -116,7 +131,7 @@ async def working(
     if message_id:
         await _quiet(tg.react(chat_id, message_id, SEEN), "reaction")
     await w.show()
-    loop = asyncio.create_task(w.keep_alive())
+    loop = w._keeper = asyncio.create_task(w.keep_alive())
     ok = False
     try:
         yield w

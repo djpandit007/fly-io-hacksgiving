@@ -6,6 +6,7 @@ forwarded (a link, a PDF, a screenshot) gets a "before you agree" check.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -16,7 +17,9 @@ from app import (
     advocate,
     agent,
     ask,
+    card,
     feedback,
+    inspector,
     judge,
     ledger,
     mail,
@@ -27,6 +30,7 @@ from app import (
     quota,
     taps,
     users,
+    wrapped,
 )
 from app.agent import Clients
 from app.benchmark import Benchmark
@@ -273,6 +277,8 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
             name = _name_for(urlparse(url).hostname or arg)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
             buttons = [[agent.unwatch_button(svc)]]
+            if reports:
+                buttons.insert(0, [("🔎 Open a change", taps.build("cl", str(svc.id)))])
             watching = f"Watching <b>{esc(svc.name)}</b> — {esc(url)}\n{agent.documents_line(conn, svc)}"
             messages: list[str | Outgoing]
             if not reports:
@@ -458,6 +464,7 @@ async def _jurisdiction(conn: sqlite3.Connection, tg: Telegram, user: User, arg:
 
 PRIVATE_TAP = "This is a private Fine Print bot. Ask the operator for a join link."
 STALE_TAP = "That button no longer works."
+TAP_FAILED = "Something went wrong. Please try again."
 
 
 class _Tap:
@@ -466,11 +473,13 @@ class _Tap:
     def __init__(self, tg: Telegram, msg: Incoming) -> None:
         self.tg, self.msg = tg, msg
         self.answered = msg.callback_id is None  # a slow tap is answered before it queues
+        self.answered_here = False  # this handler answered it (a slow tap's early answer is not counted)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         if self.answered:
             return
         self.answered = True
+        self.answered_here = True
         try:
             await self.tg.answer_callback(self.msg.callback_id or "", text, alert)
         except Exception as exc:  # noqa: BLE001 — an expired callback must not fail the tap's work
@@ -537,9 +546,15 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         log.error("handling tap failed: %s", redact(f"{type(exc).__name__}: {exc}"))
-        await t.answer("Something went wrong. Please try again.")
+        answered_before = t.answered_here  # its toast ("Opening…") is gone, and promised more
+        await t.answer(TAP_FAILED)
         if tap and tap.action in taps.SLOW:  # its "On it…" toast is gone; say so in the chat
             await tg.send(msg.chat_id, f"Something went wrong: {esc(redact(str(exc))[:300])}")
+        elif answered_before:
+            try:
+                await tg.send(msg.chat_id, TAP_FAILED)
+            except Exception as send_exc:  # noqa: BLE001 — the failure is logged above either way
+                log.info("telling the member a tap failed failed: %s", type(send_exc).__name__)
     finally:
         await t.answer()
         if user is not None:
@@ -634,10 +649,37 @@ async def _dispatch(
         case taps.Tap("rt", ref, tone):
             await t.answer("On it…")
             await t.drop_buttons()
-            if advocate.CONTRACTS.get(user.id, ref) is not None and advocate.advocate_ready(cl):
-                await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
-                                            "This can take a minute or two.")
-            await advocate.redline_kit(conn, cl, tg, user, ref, tone)
+            if advocate.CONTRACTS.get(user.id, ref) is None or not advocate.advocate_ready(cl):
+                await advocate.redline_kit(conn, cl, tg, user, ref, tone)  # sends the refusal; no bubble
+                return
+            await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
+                                        "This can take a minute or two.")
+            async with progress.working(tg, user.chat_id, None) as w:
+                outcome = await advocate.redline_kit(conn, cl, tg, user, ref, tone, on_stage=w.stage, before_sending=w.quiet)
+                w.failed = outcome != "ok"
+        case taps.Tap("cd" | "ch" as action, change_id):
+            found = inspector.watched_change(conn, user, int(change_id))
+            if found is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            show = inspector.diff_message if action == "cd" else inspector.how_checked
+            await tg.send(user.chat_id, show(conn, *found))
+        case taps.Tap("co", change_id):
+            if inspector.watched_change(conn, user, int(change_id)) is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer("Opening…")
+            card = await inspector.full_card(conn, cl, user, int(change_id))
+            if card is not None:  # None only if the member unwatched in the meantime
+                await notify.send_outgoing(conn, tg, user.chat_id, card)
+        case taps.Tap("cl", service_id):
+            listing = inspector.change_list(conn, user, int(service_id))
+            if listing is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            await notify.send_outgoing(conn, tg, user.chat_id, listing)
         case _:
             await t.answer(STALE_TAP)
 
@@ -673,6 +715,37 @@ async def _send_reply(tg: Telegram, chat: int, reply: advocate.Reply) -> None:
         await tg.send(chat, esc(reply.text), markup={"force_reply": True, "input_field_placeholder": "Field: value"})
     else:
         await tg.send(chat, reply.text, buttons=reply.buttons)
+
+
+NOTHING_TO_WRAP = "You're not watching anything yet, so there is no year to wrap up. Try /watch spotify."
+
+
+async def _wrapped(
+    conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User, chat: int, reply_to: int | None
+) -> None:
+    """The year in review: the Agreed Wrapped card, then the written dissent.
+
+    A card that cannot be drawn or sent is logged by type and skipped; the text still goes out. So is
+    a card of zeros, when none of the member's services has any stored text."""
+    if not agent.services_for(conn, user.id):
+        await tg.send(chat, NOTHING_TO_WRAP)
+        return
+    year, picture = 0, None
+    async with progress.working(tg, chat, reply_to) as w:
+        w.stage("Looking back over your year…")
+        try:
+            numbers = wrapped.stats(conn, user)
+            if numbers.words:
+                year, picture = numbers.year, await asyncio.to_thread(card.render, numbers)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("drawing the Wrapped card failed: %s", type(exc).__name__)
+        text = await agent.wrapped(conn, cl, user)
+    if picture is not None:
+        try:
+            await tg.send_photo(chat, f"agreed-wrapped-{year}.png", picture, caption=f"<b>Agreed Wrapped {year}</b>")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sending the Wrapped card failed: %s", type(exc).__name__)
+    await _reply(conn, tg, chat, [text], reply_to)
 
 
 async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incoming) -> None:
@@ -756,10 +829,7 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
             advocate.arm_redline(user)
             await tg.send(chat, advocate.REDLINE_ARMED)
         elif cmd == "/wrapped":
-            async with progress.working(tg, chat, msg.message_id) as w:
-                w.stage("Looking back over your year…")
-                text = await agent.wrapped(conn, cl, user)
-            await _reply(conn, tg, chat, [text], msg.message_id)
+            await _wrapped(conn, cl, tg, user, chat, msg.message_id)
         elif cmd in ("/members", "/remove", "/stats"):
             if not user.is_owner:
                 await tg.send(chat, "That command is owner-only.")

@@ -87,13 +87,15 @@ class FakeSwarm:
         self.results = results or {}
         self.ok = ok
         self.jobs: list[tuple[str, dict, list | None, str]] = []
+        self.stage_callbacks: list = []
 
     def available(self, role):
         return self.ok and role == "advocate"
 
-    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None):
+    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None, on_stage=None):
         assert role == "advocate"
         self.jobs.append((payload["kind"], payload, allow_hosts, detail))
+        self.stage_callbacks.append(on_stage)
         result = self.results[payload["kind"]]
         return result(payload) if callable(result) else result
 
@@ -273,9 +275,9 @@ def test_alert_offers_an_opt_out_only_when_the_judge_found_one(conn):
     v = Verdict(material=0.9, category="arbitration", opt_out=0.85, favours="company", severity=2.5)
     report = agent.ChangeReport(change_id=7, service="Acme", heading="Disputes", kind="modified",
                                 effective_at=datetime.now(UTC), verdict=v, summary="s", redline="r")
-    assert agent.alert(report, svc).buttons[-1] == [("✉️ Review & Draft Opt-Out", "v1:oc:7")]
+    assert agent.alert(report, svc).buttons[1] == [("✉️ Review & Draft Opt-Out", "v1:oc:7")]
     low = report.model_copy(update={"verdict": v.model_copy(update={"opt_out": 0.4})})
-    assert agent.alert(low, svc).buttons == [[agent.unwatch_button(svc)]]
+    assert agent.alert(low, svc).buttons == [*agent.inspector_rows(7), [agent.unwatch_button(svc)]]
 
 
 async def test_draft_from_a_change_previews_the_full_notice(conn, members):
@@ -757,6 +759,60 @@ async def test_kit_sends_the_pdf_when_the_worker_renders_one(conn, members, monk
     assert await advocate.redline_kit(conn, SimpleNamespace(swarm=kit_swarm(monkeypatch, pdf=True), ai=None), tg, a, ref, "b") == "ok"
     assert [d["filename"] for d in tg.documents] == ["redline-lease.docx", "redline-lease.pdf"]
     assert "LibreOffice" not in "\n".join(tg.texts(11))
+
+
+async def test_redline_kit_hands_its_stage_callback_to_all_three_jobs(conn, members, monkeypatch):
+    a = members[0]
+    sw, tg, stages = kit_swarm(monkeypatch), FakeTelegram(), []
+    ref = held(a)
+    assert await advocate.redline_kit(conn, SimpleNamespace(swarm=sw, ai=None), tg, a, ref, "b", on_stage=stages.append) == "ok"
+    assert sw.kinds() == ["counterparty", "consumer", "kit"] and sw.stage_callbacks == [stages.append] * 3
+
+
+class OrderedTelegram(FakeTelegram):
+    """Logs each outgoing message into a shared list, so a test can see what came before it."""
+
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+
+    async def send(self, chat, text, **kw):
+        self.log.append("send")
+        return await super().send(chat, text, **kw)
+
+    async def send_document(self, chat, filename, content, **kw):
+        self.log.append("document")
+        return await super().send_document(chat, filename, content, **kw)
+
+
+async def test_redline_kit_falls_quiet_once_before_its_first_message(conn, members, monkeypatch):
+    a = members[0]
+    order: list[str] = []
+    tg = OrderedTelegram(order)
+    cl = SimpleNamespace(swarm=kit_swarm(monkeypatch), ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "b", before_sending=lambda: order.append("quiet")) == "ok"
+    assert order[:2] == ["quiet", "document"] and order.count("quiet") == 1 and "send" in order
+
+
+async def test_a_refused_kit_falls_quiet_before_the_refusal(conn, members):
+    a = members[0]
+    order: list[str] = []
+    tg = OrderedTelegram(order)
+    cl = SimpleNamespace(swarm=None, ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "p", before_sending=lambda: order.append("quiet")) == "unavailable"
+    assert order == ["quiet", "send"] and tg.texts(11) == [advocate.UNAVAILABLE]
+
+
+async def test_a_failing_before_sending_never_changes_the_kit(conn, members, monkeypatch):
+    a = members[0]
+    tg = FakeTelegram()
+
+    def broken():
+        raise RuntimeError("bubble gone")
+
+    cl = SimpleNamespace(swarm=kit_swarm(monkeypatch), ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "b", before_sending=broken) == "ok"
+    assert [d["filename"] for d in tg.documents] == ["redline-lease.docx"]
 
 
 async def test_kit_rejects_unverified_quotes(conn, members, monkeypatch):

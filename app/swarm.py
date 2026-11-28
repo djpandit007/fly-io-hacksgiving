@@ -42,6 +42,7 @@ from app.config import Provider, settings
 from app.db import DOC_ROLES, SwarmEvent, get_kv, rows, set_kv
 from app.gateway import Gateway, Recorder
 from app.netguard import BlockedURL, resolve_public, safe_client
+from app.progress import Stage, no_stage
 
 log = logging.getLogger(__name__)
 
@@ -175,6 +176,43 @@ def lock_rules(hosts: Sequence[str]) -> NetworkPolicy:
     return NetworkPolicy(
         rules=[NetworkRule(action="allow", domain=h) for h in hosts] + [NetworkRule(action="deny", domain="*")]
     )
+
+
+# --- Narration ------------------------------------------------------------------------------------
+# What the member waiting on a job is shown at each step. Cosmetic: never a reason for a job to fail.
+
+RUN_STAGES: dict[str, str] = {
+    "playwright_crawl": "🌐 Reading the page in a quarantined browser…",
+    "counterparty_counsel": "⚖️ The other side's counsel is reading the contract…",
+    "consumer_counsel": "🛡 Your counsel is drafting the changes…",
+    "redline_build": "📝 Building the tracked-changes document…",
+}
+DEFAULT_RUN_STAGE = "⚙️ Working on the Advocate…"
+
+
+def _worker_name(role: str) -> str:
+    return role.capitalize()
+
+
+def lock_stage(role: str, allow_hosts: Sequence[str]) -> str:
+    name = _worker_name(role)
+    if not allow_hosts:
+        return f"🔒 Closing the {name}'s network…"
+    if tuple(allow_hosts) == IDLE_HOSTS.get(role):
+        return f"🔒 Locking the {name}'s network to its connectors only…"
+    return f"🔒 Locking the {name}'s network to {allow_hosts[0]}…"
+
+
+def restore_stage(role: str) -> str:
+    return f"⏪ Rewinding the {_worker_name(role)} to its clean checkpoint…"
+
+
+def _announce(on_stage: Stage, text: str) -> None:
+    """Show a step to the waiting member; a display that fails is logged and ignored."""
+    try:
+        on_stage(text)
+    except Exception as exc:  # noqa: BLE001 — narration is best effort
+        log.debug("stage callback failed: %s", type(exc).__name__)
 
 
 # --- Exec output ----------------------------------------------------------------------------------
@@ -316,8 +354,11 @@ class Swarm:
     # --- Job lifecycle ---
 
     @asynccontextmanager
-    async def job(self, role: str, allow_hosts: Sequence[str] | None) -> AsyncIterator[None]:
+    async def job(
+        self, role: str, allow_hosts: Sequence[str] | None, *, on_stage: Stage = no_stage
+    ) -> AsyncIterator[None]:
         """Lock egress (when hosts are given), run the body, then always close egress and restore.
+        Each step is announced through `on_stage` (best effort), the restore even when the body failed.
 
         A failed lock aborts the job before anything runs: a worker never crawls unlocked. A failed
         clean-up fails closed: the job's result is discarded (SwarmError replaces it) and the worker is
@@ -337,6 +378,7 @@ class Swarm:
             try:
                 if allow_hosts is not None:
                     rules = lock_rules(allow_hosts)
+                    _announce(on_stage, lock_stage(role, allow_hosts))
                     started = time.monotonic()
                     try:
                         await self.set_network_policy(role, rules)
@@ -350,6 +392,7 @@ class Swarm:
                     await asyncio.sleep(POLICY_SETTLE)
                 yield
             finally:
+                _announce(on_stage, restore_stage(role))
                 await self._reset(role, close_egress=allow_hosts is not None)
 
     async def _reset(self, role: str, close_egress: bool) -> None:
@@ -390,20 +433,22 @@ class Swarm:
         detail: str = "",
         args: Sequence[str] = (),
         timeout: float | None = None,
+        on_stage: Stage = no_stage,
     ) -> dict[str, Any]:
         """Run the role's runner with `payload` as JSON on stdin; return its JSON result.
 
         `allow_hosts=None` leaves the worker's egress policy as it is. `detail` is a generic label for
         telemetry (e.g. ``playwright_crawl``). Raises SwarmError (or an httpx error) on failure; the base
-        checkpoint is restored either way.
+        checkpoint is restored either way. `on_stage` is told each step (see ``job`` and RUN_STAGES).
         """
         limit = timeout or TIMEOUTS.get(role, SCOUT_TIMEOUT)
         body = (payload.model_dump_json() if isinstance(payload, BaseModel) else json.dumps(payload)).encode()
         started = time.monotonic()
         outcome = "error"
         try:
-            async with self.job(role, allow_hosts):
+            async with self.job(role, allow_hosts, on_stage=on_stage):
                 self._event(role, "run", detail or "job")
+                _announce(on_stage, RUN_STAGES.get(detail, DEFAULT_RUN_STAGE))
                 try:
                     async with asyncio.timeout(limit):
                         out = await self.exec(role, [PYTHON, RUNNERS[role], *args], body, limit)
@@ -427,7 +472,9 @@ class Swarm:
 
     # --- Scout ---
 
-    async def scout(self, url: str, *, screenshot: bool = False, extra_hosts: Sequence[str] = ()) -> ScoutResult:
+    async def scout(
+        self, url: str, *, screenshot: bool = False, extra_hosts: Sequence[str] = (), on_stage: Stage = no_stage
+    ) -> ScoutResult:
         """Render `url` on the Scout Sprite under a DNS lock to the URL's own site.
 
         The URL must resolve to public addresses (checked here first); BlockedURL otherwise.
@@ -441,7 +488,7 @@ class Swarm:
         url = await landing_url(url)
         hosts = egress_hosts(url, extra_hosts)
         job = ScoutJob(url=url, allow_hosts=hosts, screenshot=screenshot)
-        data = await self.run_job("scout", job, allow_hosts=hosts, detail="playwright_crawl")
+        data = await self.run_job("scout", job, allow_hosts=hosts, detail="playwright_crawl", on_stage=on_stage)
         try:
             result = ScoutResult.model_validate(data)
         except ValidationError as exc:
