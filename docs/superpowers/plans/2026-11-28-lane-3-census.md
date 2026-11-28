@@ -258,7 +258,7 @@ git commit -m "Grade a document's standing clauses with Jev alone"
 - Produces:
   - `census.FLAG_LABELS: dict[str, str]`, exactly: `auto_renews: "auto-renews"`, `arbitration: "binding arbitration"`, `data_sharing: "shares or sells your data"`, `unilateral_changes: "can change the terms without asking"`, `content_licence: "broad licence to your content"`, `hard_to_cancel: "hard to cancel"`, `ai_model_training: "can train AI on your data"`, `data_broker_sale: "sells data to brokers"`, `biometric_or_location: "collects biometrics or location"`, `indefinite_retention: "keeps data indefinitely"`, `cross_context_ads: "tracks you across sites"`, `no_deletion_right: "no right to deletion"`.
   - `census.site(url_or_host: str) -> str`: the registrable domain of a URL or a bare host.
-  - `census.own_site(conn, url: str) -> str | None`: the census domain a watched page belongs to, or `None`. It is `site(url)` when the census has rows for that domain and the page is the service's own: either `discover.is_user_content(url)` is false, or the page is a graded page itself (the same host ignoring a leading `www.`, and the same path ignoring a trailing slash, as a `url` stored for that domain). A page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms, and is never shown its grades.
+  - `census.own_site(conn, url: str) -> str | None`: the census domain a watched page belongs to, or `None`. It is `site(url)` when the census has rows for that domain, the page's host (ignoring a leading `www.`) is the host of one of that domain's graded documents (so `aws.amazon.com` is not matched by terms graded on `www.amazon.com`), and the page is the service's own: either `discover.is_user_content(url)` is false, or the page is a graded page itself (the same host ignoring a leading `www.`, and the same path ignoring a trailing slash, as a `url` stored for that domain). A page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms, and is never shown its grades.
   - `census.save(conn, seed: Seed, role: str, url: str, sha: str, grades: list[FlagGrade], at: datetime | None = None) -> None`: in one transaction, replaces every row for `(site(seed.terms), role)`. It refuses an empty list of grades with a `ValueError`, so a grading that returned nothing cannot erase what is stored.
   - `census.graded_sha(conn, domain: str, role: str) -> str | None`.
   - `census.drop(conn, domain: str) -> list[CensusRow]`: deletes that domain's rows and returns them.
@@ -368,7 +368,7 @@ git commit -m "Store the census and read shares, rankings and a service's standi
   - `benchmark.from_matches(matches, severity, exclude_service=None, exclude_site=None)` and `benchmark.benchmark_clause(gw, text, category, severity, exclude_service=None, *, exclude_site=None, vector=None)`: a match is left out when its `service` equals `exclude_service` or its non-empty `site` equals `exclude_site`.
   - `agent._change_benchmark` passes `exclude_site=discover.registrable_domain(<host of svc.terms_url>)`.
   - `census.vector_id(domain, role, flag) -> str`: `f"census-{domain}-{role}-{flag}"`.
-  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted. It tries every clause: one that fails is logged by exception type and skipped. `memory.similar` (the "wording you already accepted" lines) leaves out census clauses, which are matches with a non-empty `site`.
+  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted. It tries every clause: one that fails is logged by exception type and skipped. `memory.similar` (the "wording you already accepted" lines) leaves out census clauses, which are matches with a non-empty `site`, and asks Pinecone for enough extra matches (`top_k + 3 + 24`) that a watched service's census clauses cannot crowd its own precedents out.
   - `async census.unpublish(gw: Gateway, rows: list[CensusRow]) -> int`: the same upsert for each located row with `public=False`, so benchmarks' `public: true` filter leaves it out.
 
 - [ ] **Step 1: Write the failing tests**
@@ -460,7 +460,7 @@ git commit -m "Publish census clauses and name gentler services in the benchmark
 - Consumes: `grade` (Task 2), `save`, `graded_sha`, `drop`, `status` (Task 3), `publish`, `unpublish` (Task 4), `agent.page_text`, `discover.find_terms_url`, `watch.sha`, `sprite.stay_awake`.
 - Produces:
   - `census.MAX_SERVICES = 100`, `CONCURRENCY = 4`, `PROGRESS_EVERY = 10`, `MIN_PAGE_CHARS = 2_000`.
-  - `census.looks_like(role: str, text: str) -> bool`: at least `MIN_PAGE_CHARS` characters, and the word `privacy` (for `privacy`) or `terms` or `agreement` (for `terms`) at least three times, ignoring case.
+  - `census.looks_like(role: str, text: str) -> bool`: at least `MIN_PAGE_CHARS` characters, and the word `privacy` (for `privacy`) or `terms` or `agreement` (for `terms`) at least three times, ignoring case, and at least `MIN_PROSE_CHARS = 2_000` characters sitting in lines of `PROSE_LINE_CHARS = 120` characters or more: a page of links, a sign-in wall or a script shell has headings and short lines but no body of prose.
   - `async census.read_page(cl, url: str) -> str`: `agent.page_text(cl, url, may_scout=lambda: False)`.
   - `census.RunSummary(BaseModel)`: `graded: int = 0`, `unchanged: int = 0`, `failed: list[str] = []`, `published: int = 0`.
   - `async census.run(conn, cl, seeds: Sequence[Seed], *, notify: Callable[[str], Awaitable[None]] | None = None) -> RunSummary`.
@@ -478,7 +478,8 @@ Owner commands and exact replies:
 | `/census drop …` while a run is going | `A census run is going. Drop it when the run has finished.` |
 | the run itself raised | `Census stopped: RuntimeError.` |
 | `/census drop spotify.com` | `Dropped spotify.com: 12 rows removed, 5 clauses withdrawn from benchmarks.` or `Nothing in the census for spotify.com.` With Pinecone configured the clauses are withdrawn first and the rows deleted only when every located clause was withdrawn; otherwise `Couldn't withdraw every clause for spotify.com from benchmarks, so nothing was dropped. Try again.` |
-| `/census anything-else` | `Usage: /census, /census run, or /census drop <domain>.` (escaped) |
+| `/census anything-else` | `Usage: /census, /census run, /census drop <domain>, or /census restore <domain>.` (escaped) |
+| `/census restore spotify.com` | `Restored spotify.com. The next /census run will grade it.` or `spotify.com was not dropped.` A dropped domain is remembered (in `kv`) and skipped by every later run until it is restored; a run's finished message ends with ` 1 dropped service skipped.` (or `N dropped services skipped.`) when it skipped any. |
 
 The run happens in a background task that the bot keeps a reference to, inside `sprite.stay_awake("census", expire="10m")`, and reports to the owner's chat.
 
@@ -664,7 +665,7 @@ Tap a flag for the harshest and gentlest. /radar spotify shows one service.
   One line per `shares` entry with a percentage above zero, in that order, and one button per line, two to a row: the capitalised label, data `rf:<flag>`.
 - `radar`, nothing graded: `The census hasn't been run yet.` with no buttons.
 - `flag_card`: `<b>Binding arbitration</b> · 50 of 82 services`, then `Harshest: Uber (Major 2.9), Lyft (Major 2.7)`, then `Gentlest: Tidal (Minor 0.8), Qobuz (Minor 1.1)`, then `<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. Information, not legal advice.</i>`. With no located clause, the two ranking lines are replaced by `No clause was located precisely enough to rank.`
-- `service_card`: `<b>Spotify</b> · census of 29 Nov 2026`; one line per standing flag, `🔴 Binding arbitration — Major (2.6/3)` (`— not scored` when it has no severity); when there are none, `🟢 None of the red flags I check for.`; then, when any flag has a clause, `<blockquote expandable><b>What the documents say</b>` with one line per clause as `<b>{Label}</b>: “{clause cut to 300 characters}”` and `</blockquote>`; then `<i>Information, not legal advice.</i>`. One button: `👀 Watch Spotify`, data `w:<domain>`.
+- `service_card`: `<b>Spotify</b> · census of 29 Nov 2026`; one line per standing flag, `🔴 Binding arbitration — Major (2.6/3)` (`— not scored` when it has no severity); then one line per document that needs saying: `⚪ I couldn't read its terms, so I say nothing about them.` when the service has no terms rows; `🟢 Terms: none of the red flags I check for.` when its terms were graded and nothing was found; `🟢 Privacy policy: none of the red flags I check for.` when its privacy policy was graded and nothing was found; `⚪ Privacy policy: not graded.` when it has no privacy rows (a service is never called clean for a document that was not read); then, when any flag has a clause, `<blockquote expandable><b>What the documents say</b>` with one line per clause as `<b>{Label}</b>: “{clause cut to 300 characters}”` and `</blockquote>`; then `<i>Information, not legal advice.</i>`. One button: `👀 Watch Spotify`, data `w:<domain>`.
 - `/radar spotify` for a service not in the census: `Spotify isn't in the census. /radar shows what is.`
 
 - [ ] **Step 1: Write the failing tests**
@@ -748,7 +749,7 @@ git commit -m "Add /radar: what popular services' terms say today"
 
 Behaviour and exact copy:
 
-- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.own_site(conn, url)` gives a domain, send `<b>{Name}</b> today: {line}` (the line is `census.standing_line(conn, domain)`) and, on the next line, `Now reading a year of its past versions…`. A page that is not the census service's own gets no such line: a Google Doc is not Google's terms. The rest of `/watch` is unchanged.
+- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.own_site(conn, url)` gives a domain, send `<b>{census name}</b>'s own terms today: {line}` (the name is the one the census graded the service under, not the name of the page being watched, and the line is `census.standing_line(conn, domain)`). The send is best effort: if it fails the watch goes on and, on the next line, `Now reading a year of its past versions…`. A page that is not the census service's own gets no such line: a Google Doc is not Google's terms. The rest of `/watch` is unchanged.
 - **Offer.** When `names_in` finds names (for `/watch …` and for a plain message), send `Watch these 3? <b>Spotify</b>, <b>Netflix</b>, <b>Uber</b>` with buttons `Yes, watch all` (`wa:<ref>`) and `No` (`n`). Names are shown with their first letter capitalised.
 - **Yes, watch all.** Take the offer out of `WATCH_OFFERS`. If it is gone: `That offer has expired. Send me the names again.` Otherwise, inside one progress bubble, subscribe to each in turn with the stage `2 of 3: Netflix…`, then send one closing message:
 
@@ -821,7 +822,7 @@ async def test_watch_says_what_a_census_service_says_today(conn, tg, monkeypatch
 
     monkeypatch.setattr(agent, "subscribe", subscribe)
     await say(conn, tg, 1, "/watch https://acme.test/terms")
-    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b> today:"))
+    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b>'s own terms today:"))
     assert "🔴 binding arbitration (census, " in first and first.endswith("Now reading a year of its past versions…")
 
 
