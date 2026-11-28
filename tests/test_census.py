@@ -1,0 +1,79 @@
+import pytest
+
+from app import agent, census, db, playbooks
+
+DOC = "\n".join([  # noqa: FLY002 -- one line per heading and body reads as the document does
+    "## 1. Your account", "You must keep your password safe.",
+    "## 2. Fees", "Subscriptions renew automatically each month until you cancel.",
+    "## 3. Disputes", "All disputes are resolved by binding arbitration and you waive any class action.",
+])
+
+
+@pytest.fixture
+def conn(tmp_path):
+    return db.connect(tmp_path / "census.db")
+
+
+def test_the_census_uses_the_same_bar_as_verdict_cards():
+    assert census.FOUND == agent.FOUND
+    both = set(playbooks.battery("consumer_tos")) | set(playbooks.battery("privacy_and_ai"))
+    assert both <= set(census.FLAG_WORDS)
+
+
+def test_windows_cover_a_long_document_with_overlap():
+    assert census.windows("short") == ["short"]
+    parts = census.windows("x" * 200_000)
+    assert [len(p) for p in parts] == [90_000, 90_000, 30_000]
+
+
+def test_candidates_are_the_sections_that_use_the_flags_words():
+    assert census.candidates(DOC, "arbitration")[0].startswith("## 3. Disputes")
+    assert census.candidates(DOC, "auto_renews")[0].startswith("## 2. Fees")
+    assert census.candidates(DOC, "content_licence") == []
+    flat = "Welcome to Acme.\n\nAll disputes go to binding arbitration.\n\nThanks for reading."
+    assert census.candidates(flat, "arbitration") == ["All disputes go to binding arbitration."]
+
+
+def fake_jev(monkeypatch, flags, sections, severity=2.4):
+    async def red_flags(gw, title, text, battery):
+        return {k: flags.get(k, 0.1) for k in battery}
+
+    async def nouls(gw, state, questions):
+        return {k: sections.get(k, 0.0) for k in questions}
+
+    async def clause_severity(gw, clauses):
+        return [severity for _ in clauses]
+
+    monkeypatch.setattr(census.judge, "red_flags", red_flags)
+    monkeypatch.setattr(census.judge, "nouls", nouls)
+    monkeypatch.setattr(census.judge, "clause_severity", clause_severity)
+
+
+async def test_grade_locates_scores_and_notes_the_opt_out(monkeypatch):
+    fake_jev(monkeypatch, {"arbitration": 0.9, "auto_renews": 0.9},
+             {"arbitration__1": 0.95, "opt__arbitration__1": 0.8, "auto_renews__1": 0.4})
+    grades = {g.flag: g for g in await census.grade(None, "Acme", "terms", DOC)}
+    assert list(grades) == list(playbooks.battery("consumer_tos"))
+    arbitration = grades["arbitration"]
+    assert (arbitration.p, arbitration.severity, arbitration.has_opt_out) == (0.9, 2.4, True)
+    assert arbitration.clause.startswith("## 3. Disputes")
+    assert grades["auto_renews"] == census.FlagGrade(flag="auto_renews", p=0.9)   # found, but no section confirmed
+    assert grades["hard_to_cancel"] == census.FlagGrade(flag="hard_to_cancel", p=0.1)
+
+
+async def test_grade_keeps_the_highest_answer_across_windows(monkeypatch):
+    fake_jev(monkeypatch, {}, {})
+    monkeypatch.setattr(census, "windows", lambda text: ["first", "second"])
+
+    async def red_flags(gw, title, text, battery):
+        return {k: (0.9 if (k, text) == ("arbitration", "second") else 0.2) for k in battery}
+
+    monkeypatch.setattr(census.judge, "red_flags", red_flags)
+    grades = {g.flag: g.p for g in await census.grade(None, "Acme", "terms", DOC)}
+    assert grades["arbitration"] == 0.9 and grades["auto_renews"] == 0.2
+
+
+async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
+    fake_jev(monkeypatch, {}, {})
+    grades = await census.grade(None, "Acme", "privacy", DOC)
+    assert [g.flag for g in grades] == list(playbooks.battery("privacy_and_ai"))
