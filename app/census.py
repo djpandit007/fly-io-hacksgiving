@@ -55,6 +55,7 @@ MIN_PROSE_CHARS = 2_000   # of a page's text, at least this much must sit in lin
 PROSE_LINE_CHARS = 120    # ...lines this long or longer: a link hub, a sign-in wall or a script shell has none
 DROPPED_KEY = "census_dropped"  # kv: the domains /census drop removed, which later runs skip
 PENDING_SHA = ""  # a document saved before its clauses were all published: graded again next run
+UNPUBLISHED = "unpublished:"  # prefixes the hash of a document graded without Pinecone: none of it is public
 
 # Flags that ask whether something is missing. A window without the relevant section looks as if the
 # right were missing, so every window must agree; and an absence has no clause to quote.
@@ -610,14 +611,22 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
     With Pinecone, a clause that is gone is withdrawn first; then the new grades are saved with an empty
     hash (PENDING_SHA), so every clause about to go public has a row to withdraw it by, while the
     document still counts as not graded; then they are published, and only when every one was is the
-    real hash saved. Anything that falls short fails the document, and the next run grades it again."""
+    real hash saved. Anything that falls short fails the document, and the next run grades it again.
+
+    Without Pinecone, the hash is saved prefixed with UNPUBLISHED, so a later run with Pinecone grades
+    the document again and publishes it. A run without Pinecone cannot withdraw a clause, so it leaves a
+    document whose clauses are public (a plain, non-empty hash) exactly as it is, and counts it unchanged."""
     found = await _locate(cl, seed, role, url)
     if found is None:
         summary.failed.append(f"{seed.name} ({role})")
         return
     url, text = found
     domain, digest = site(seed.terms), sha(text)
-    if graded_sha(conn, domain, role) == digest:
+    held = graded_sha(conn, domain, role)
+    public = held is not None and held != PENDING_SHA and not held.startswith(UNPUBLISHED)
+    if cl.pinecone is None:
+        digest = UNPUBLISHED + digest
+    if held == digest or (public and cl.pinecone is None):
         summary.unchanged += 1
         return
     grades = await grade(cl.ai, seed.name, role, text)

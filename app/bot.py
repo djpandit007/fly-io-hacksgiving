@@ -416,7 +416,7 @@ async def _remove(conn: sqlite3.Connection, tg: Telegram, user: User, arg: str) 
 
 
 CENSUS_USAGE = "Usage: /census, /census run, /census drop <domain>, or /census restore <domain>."
-CENSUS_BUSY = "A census run is going. Drop it when the run has finished."
+CENSUS_BUSY = "A census run is going. {} it when the run has finished."
 CENSUS_NAMED = 10  # failed documents named in the finished message; the rest are counted
 
 # The census run going in the background, kept so it is not collected and so only one runs at a time.
@@ -502,11 +502,12 @@ async def _census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: Use
             await tg.send(chat, "A census run is already going.")
             return
         census_task = asyncio.create_task(_run_census(conn, cl, tg, chat))
-        listed = min(len(census.SEEDS), census.MAX_SERVICES)
+        skip = census.dropped(conn)
+        listed = sum(census.site(seed.terms) not in skip for seed in census.SEEDS[:census.MAX_SERVICES])
         await tg.send(chat, f"Census started: {listed} services. I'll report as it goes.")
     elif sub in ("drop", "restore") and rest and " " not in rest:
         if census_task is not None and not census_task.done():
-            await tg.send(chat, CENSUS_BUSY)
+            await tg.send(chat, CENSUS_BUSY.format(sub.capitalize()))
             return
         if sub == "drop":
             await _census_drop(conn, cl, tg, chat, rest)

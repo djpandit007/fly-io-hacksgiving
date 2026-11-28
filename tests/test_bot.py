@@ -1463,6 +1463,23 @@ async def test_census_usage_is_escaped(conn, tg):
                                 "/census restore &lt;domain&gt;.")
 
 
+async def test_census_started_counts_only_the_services_the_run_works_through(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    release = asyncio.Event()
+
+    async def slow_run(conn_, cl_, seeds, notify=None):
+        await release.wait()
+        return census.RunSummary()
+
+    monkeypatch.setattr(census, "run", slow_run)
+    monkeypatch.setattr(census, "SEEDS", tuple(census.Seed(f"S{n}", f"https://s{n}.test/t") for n in range(82)))
+    census.remember_drop(conn, "s3.test")
+    await say(conn, tg, 1, "/census run")
+    assert tg.to(1)[-1] == "Census started: 81 services. I'll report as it goes."
+    release.set()
+    await bot.census_task
+
+
 async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch):
     await say(conn, tg, 1, "/start owner-code")
     _graded(conn)
@@ -1479,7 +1496,7 @@ async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch
     assert census.status(conn).services == 1
     census.remember_drop(conn, "acme.test")
     await say(conn, tg, 1, "/census restore acme.test")
-    assert tg.to(1)[-1] == "A census run is going. Drop it when the run has finished."
+    assert tg.to(1)[-1] == "A census run is going. Restore it when the run has finished."
     assert census.dropped(conn) == {"acme.test"}
     release.set()
     await bot.census_task

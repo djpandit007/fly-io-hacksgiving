@@ -22,7 +22,8 @@ from app.metrics import dig
 EMBED_MODEL = "llama-text-embed-v2"  # 1024 dimensions
 MAX_CHARS = 6000                     # stay inside the embedding model's input limit
 METADATA_TEXT_CHARS = 2000           # Pinecone metadata is capped at 40 KB per vector
-CENSUS_CROWD = 24                    # extra matches asked for, so a service's census clauses never crowd out its own
+CENSUS_CROWD = 150                   # extra matches asked for, so census clauses never crowd out a service's own:
+                                     # a census service publishes at most ten, and a member may watch a dozen
 
 
 class Precedent(BaseModel):

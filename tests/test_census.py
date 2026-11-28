@@ -325,9 +325,11 @@ async def test_a_census_clause_is_never_a_precedent_the_member_accepted():
 
 
 @respx.mock
-async def test_a_dozen_census_clauses_never_crowd_out_a_watched_services_own():
-    census_matches = [{"id": f"census-spotify.com-terms-f{n}", "score": 0.99 - n / 100, "metadata": {
-        "service": "Spotify", "site": "spotify.com", "heading": f"Flag {n}", "text": f"Census {n}."}} for n in range(12)]
+async def test_a_dozen_census_services_clauses_never_crowd_out_a_watched_services_own():
+    # a member watching a dozen census services, each with its ten clauses, all closer than their own
+    census_matches = [{"id": f"census-s{s}.test-terms-f{n}", "score": 0.99 - (s * 10 + n) / 1000, "metadata": {
+        "service": "Spotify", "site": f"s{s}.test", "heading": f"Flag {n}", "text": f"Census {s}.{n}."}}
+        for s in range(12) for n in range(10)]
     own = {"id": "chg-7", "score": 0.8, "metadata": {"service": "Spotify", "heading": "Disputes", "text": "Watched text."}}
 
     def query(request):  # Pinecone returns at most topK matches, best first
@@ -538,6 +540,40 @@ async def test_without_pinecone_nothing_is_published_or_withdrawn(conn, monkeypa
     summary = await census.run(conn, SimpleNamespace(**{**vars(CL), "pinecone": None}),
                                (Seed("Acme", "https://acme.test/terms"),))
     assert (summary.graded, summary.published, published) == (1, 0, [])
+
+
+async def test_a_census_graded_without_pinecone_is_published_once_pinecone_is_set_up(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    without = SimpleNamespace(**{**vars(CL), "pinecone": None})
+    first = await census.run(conn, without, (seed,))
+    assert (first.graded, first.published, published) == (1, 0, [])
+    assert census.graded_sha(conn, "acme.test", "terms") == census.UNPUBLISHED + census.sha(TERMS)
+    second = await census.run(conn, without, (seed,))
+    assert (second.graded, second.unchanged, published) == (0, 1, [])
+    third = await census.run(conn, CL, (seed,))
+    assert (third.graded, third.unchanged, third.published, published) == (1, 0, 1, [("Acme", "terms")])
+    assert census.graded_sha(conn, "acme.test", "terms") == census.sha(TERMS)
+
+
+async def test_a_run_without_pinecone_leaves_a_published_document_alone(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    await census.run(conn, CL, (seed,))
+    old = census.stored(conn, "acme.test")
+
+    async def regrade(gw, name, role, text):
+        raise AssertionError("a document whose clauses are public is not graded without Pinecone")
+
+    monkeypatch.setattr(census, "grade", regrade)
+    serve(monkeypatch, TERMS + "Changed.")
+    summary = await census.run(conn, SimpleNamespace(**{**vars(CL), "pinecone": None}), (seed,))
+    assert (summary.graded, summary.unchanged, summary.failed) == (0, 1, [])
+    assert census.stored(conn, "acme.test") == old
+    assert census.graded_sha(conn, "acme.test", "terms") == census.sha(TERMS)
 
 
 async def test_terms_found_on_another_site_are_never_graded(conn, monkeypatch):
