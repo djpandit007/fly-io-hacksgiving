@@ -17,6 +17,7 @@ SCOUT_CHECKS_PER_DAY = 10  # one-off link checks that fall back to a Scout brows
 NEW_SERVICES_PER_DAY = 5   # watches that have to read a service no one watches yet
 CHECKS_PER_DAY = 15        # documents and links sent for a check
 QUESTIONS_PER_DAY = 30     # /ask questions
+MESSAGES_PER_DAY = 200     # every message and tap: the backstop for paths with no limit of their own
 
 
 def _key(name: str, user_id: int) -> str:

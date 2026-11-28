@@ -504,3 +504,15 @@ async def test_email_overview_covers_only_the_cards_shown(conn, member, monkeypa
     cards = await intake._terms_update(conn, agent.Clients(), None, member, "svc.test")
     assert seen == [["H3", "H4", "H5"]]
     assert cards[1] == "OVERVIEW" and len(cards) == 5  # header, overview, the 3 cards it describes
+
+
+@respx.mock
+async def test_confirming_a_join_on_a_full_bot_says_so_by_email_and_stays_pending(conn, tg, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 1)
+    code = users.start_email_only_join(conn, "join-code", "late@example.com")
+    users.join_member(conn, "join-code", chat_id=7)  # the last seat goes to someone else
+    respx.post(f"{AM}/messages/send", name="send").mock(return_value=httpx.Response(200, json={}))
+    confirm = mock_message(**{"from": "late@example.com", "subject": "Re: Confirm", "text": f"Me. {code}"})
+    await process(conn, tg)
+    assert users.FULL in json.loads(confirm.calls[0].request.content)["text"]
+    assert users.pending_by_address(conn, "late@example.com").status == "pending"

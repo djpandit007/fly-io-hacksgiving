@@ -118,7 +118,8 @@ def adopt_legacy(conn: sqlite3.Connection, owner_user: User) -> None:
 
 # --- Members -------------------------------------------------------------------------------------
 
-MAX_MEMBERS = 50  # active and pending members together, the owner included
+MAX_MEMBERS = 50  # active members, the owner included; an unconfirmed email join holds no seat
+FULL = "This Fine Print bot is full. Ask the person who runs it for a spot."
 
 
 def is_join_code(code: str) -> bool:
@@ -126,8 +127,8 @@ def is_join_code(code: str) -> bool:
 
 
 def has_room(conn: sqlite3.Connection) -> bool:
-    """Whether someone new may join."""
-    taken = conn.execute("SELECT COUNT(*) FROM users WHERE status IN ('active', 'pending')").fetchone()[0]
+    """Whether someone new may join, or a pending member be made active."""
+    taken = conn.execute("SELECT COUNT(*) FROM users WHERE status = 'active'").fetchone()[0]
     return taken < MAX_MEMBERS
 
 
@@ -144,6 +145,8 @@ def join_member(
     email = email.strip().lower() if email else None
     existing = (by_chat(conn, chat_id) if chat_id is not None else None) or (by_email(conn, email) if email else None)
     if existing:
+        if existing.status == "pending" and not has_room(conn):
+            return None
         if existing.status != "active":
             conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (existing.id,))
         return by_id(conn, existing.id)
@@ -197,7 +200,7 @@ RESEND_AFTER = timedelta(seconds=60)
 MAX_CODES_PER_USER_PER_DAY = 5
 MAX_CODES_PER_ADDRESS_PER_DAY = 3
 
-VerifyResult = Literal["ok", "wrong", "expired", "none", "too_many", "in_use", "locked"]
+VerifyResult = Literal["ok", "wrong", "expired", "none", "too_many", "in_use", "locked", "full"]
 
 
 class EmailInUse(Exception):
@@ -298,6 +301,8 @@ def verify_email(conn: sqlite3.Connection, user: User, code: str) -> VerifyResul
     if holder and holder.id != user.id:
         clear()
         return "in_use"
+    if fresh.status == "pending" and not has_room(conn):
+        return "full"  # stays pending with its code, which still works once a seat frees up
     address = fresh.email_pending
     conn.execute(
         "UPDATE users SET email = ?, email_pending = NULL, email_code_hash = NULL, email_code_expires = NULL, "

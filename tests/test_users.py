@@ -77,3 +77,18 @@ def test_a_full_bot_takes_no_new_members_but_keeps_the_old(conn, monkeypatch):
     assert users.join_member(conn, "join-code", chat_id=3, name="C") is None
     assert users.join_member(conn, "join-code", chat_id=1, name="A").id == first.id
     assert users.start_email_only_join(conn, "join-code", "late@example.com") is None
+
+
+def test_unconfirmed_email_joins_hold_no_seat(conn, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 2)
+    addresses = [f"p{i}@example.com" for i in range(5)]
+    codes = {a: users.start_email_only_join(conn, "join-code", a) for a in addresses}
+    assert all(codes.values()) and users.has_room(conn)
+    assert users.join_member(conn, "join-code", chat_id=1, name="A")
+    assert users.join_member(conn, "join-code", chat_id=2, name="B") and not users.has_room(conn)
+    assert users.confirm_email_only(conn, "p0@example.com", codes["p0@example.com"]) == "full"
+    pending = users.pending_by_address(conn, "p0@example.com")
+    assert pending.status == "pending" and pending.email_code_attempts == 0 and len(users.members(conn)) == 2
+    users.remove(conn, users.by_chat(conn, 2).id)  # a seat frees up: the same correct code still works
+    assert users.confirm_email_only(conn, "p0@example.com", codes["p0@example.com"]) == "ok"
+    assert users.by_email(conn, "p0@example.com").status == "active"

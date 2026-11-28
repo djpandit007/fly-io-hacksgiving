@@ -1123,3 +1123,29 @@ async def test_a_full_bot_says_so_to_a_newcomer(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 3, "/start join-code")
     assert tg.to(3) == ["This Fine Print bot is full. Ask the person who runs it for a spot."] and users.by_chat(conn, 3) is None
+
+
+MESSAGES_NOTICE = "That's today's limit of 2 messages on this shared bot. It resets at midnight UTC."
+
+
+async def test_a_member_past_the_daily_message_ceiling_is_told_once_then_ignored(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 2)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")   # not a member yet: not counted
+    member = users.by_chat(conn, 2)
+    await say(conn, tg, 2, "/help")
+    await say(conn, tg, 2, "/list")
+    sent, calls = len(tg.to(2)), len(tg.calls)
+    await say(conn, tg, 2, "/watch alpha")       # the third message: only the notice
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    await say(conn, tg, 2, "/watch beta")        # after the notice: no reply at all
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    assert [c for c in tg.calls[calls:] if c[0] in ("draft", "react", "typing")] == []   # no progress bubble
+    await tap(conn, tg, 2, bot.taps.build("w", "gamma"))
+    assert MESSAGES_NOTICE in answers(tg) and tg.to(2)[sent:] == [MESSAGES_NOTICE]
+    assert agent.services_for(conn, member.id) == []
+    owner_sent = len(tg.to(1))
+    for _ in range(4):                           # the owner is never counted
+        await say(conn, tg, 1, "/list")
+    assert len(tg.to(1)) == owner_sent + 4

@@ -120,6 +120,8 @@ async def resolve_sender(conn: sqlite3.Connection, cl: Clients, msg: mail.Messag
     if confirmed is not None:
         if confirmed == "ok":
             await mail.respond(cl.mail, msg, CONFIRMED_TEXT + FOOTER)
+        elif confirmed == "full":
+            await mail.respond(cl.mail, msg, users.FULL + FOOTER)
         return None
     code = settings.join_code.get_secret_value()
     if code and code in (msg.subject or ""):

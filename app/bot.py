@@ -112,7 +112,7 @@ Documents, links and questions you send are read by AI providers on the operator
 only the deadlines I extract and your watchlist. I give information, not legal advice."""
 
 PRIVATE = "This is a private Fine Print bot: {hint}."
-FULL = "This Fine Print bot is full. Ask the person who runs it for a spot."
+MESSAGES_LIMIT = "That's today's limit of {n} messages on this shared bot. It resets at midnight UTC."
 NEW_SERVICES_LIMIT = (
     "That's today's limit of {n} new services on this shared bot. Services someone already watches are still "
     "instant. The limit resets at midnight UTC."
@@ -211,7 +211,7 @@ async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str
         await _send_help(tg, member)
         return member
     if users.is_join_code(arg) and not users.has_room(conn):
-        await tg.send(msg.chat_id, FULL)
+        await tg.send(msg.chat_id, users.FULL)
         return None
     hint = "ask the operator for a join link, or for a join code to send after /start"
     await tg.send(msg.chat_id, PRIVATE.format(hint=hint))
@@ -349,6 +349,7 @@ VERIFY_REPLIES = {
     "too_many": "Too many wrong codes. Send /email again for a new one.",
     "in_use": "That address was just linked to another member, so I can't link it to you.",
     "locked": "Too many wrong codes. Email linking is paused for 24 hours.",
+    "full": users.FULL,
 }
 
 
@@ -488,6 +489,9 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
     tap = taps.parse(msg.data)
     outcome = "ok"
     user = users.active(users.by_chat(conn, msg.chat_id))
+    if user is not None and not quota.allowed(conn, user, "message", quota.MESSAGES_PER_DAY):
+        await t.answer(MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
+        return
     try:
         if user is None:
             await t.answer(PRIVATE_TAP, alert=True)
@@ -614,6 +618,11 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
     cmd, arg = cmd.lower().split("@")[0], arg.strip()
 
     user = users.active(users.by_chat(conn, msg.chat_id))
+    if user is not None and not quota.allowed(conn, user, "message", quota.MESSAGES_PER_DAY):
+        # Told once a day; replying to every message past the ceiling would let one member flood the queue.
+        if quota.take(conn, "message_notice", user.id, 1):
+            await tg.send(msg.chat_id, MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
+        return
     if cmd == "/start" and (user is None or arg):
         if user is None:
             metrics.count(conn, "command", "/start")
