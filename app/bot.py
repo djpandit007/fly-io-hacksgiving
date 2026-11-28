@@ -115,7 +115,7 @@ OWNER_HELP = """
 /members — who has joined
 /stats — how the bot is running: daily runs, providers, cost and usage
 /remove <i>id</i> — remove a member
-/census — popular services graded for benchmarks: /census run, /census drop <i>domain</i>"""
+/census — popular services graded for benchmarks: /census run, /census drop <i>domain</i>, /census restore <i>domain</i>"""
 
 WELCOME = """Welcome to <b>Fine Print</b>, {name}! 👋
 
@@ -292,8 +292,11 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
             messages = [NEW_SERVICES_LIMIT.format(n=quota.NEW_SERVICES_PER_DAY)]
         else:
             name = _name_for(urlparse(url).hostname or arg)
-            if line := _census_line(conn, name, url):
-                await tg.send(chat, line)
+            if line := _census_line(conn, url):
+                try:
+                    await tg.send(chat, line)
+                except Exception as exc:  # noqa: BLE001 — a lost census line never stops the watch
+                    log.warning("census line failed to send: %s", type(exc).__name__)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
             buttons = [[agent.unwatch_button(svc)]]
             if reports:
@@ -310,12 +313,16 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
     await _reply(conn, tg, chat, messages, reply_to, buttons)
 
 
-def _census_line(conn: sqlite3.Connection, name: str, url: str) -> str | None:
-    """What the census says of this page's service today, or None. Only the service's own page gets
-    its grades: a page anyone can publish on its platform (a Google Doc) is not its terms."""
+def _census_line(conn: sqlite3.Connection, url: str) -> str | None:
+    """What the census says of this page's service's own terms today, or None. Only a page on a host the
+    service's own documents were read on gets a line (a Google Doc is not Google's terms), and the service
+    is named as the census graded it, so the line stays true when the page is another of its documents."""
     domain = census.own_site(conn, url)
     line = census.standing_line(conn, domain) if domain else None
-    return f"<b>{esc(name)}</b> today: {line}\nNow reading a year of its past versions…" if line else None
+    name = census.graded_name(conn, domain) if line and domain else None
+    if not line or name is None:
+        return None
+    return f"<b>{esc(name)}</b>'s own terms today: {line}\nNow reading a year of its past versions…"
 
 
 def _may_add(conn: sqlite3.Connection, user: User, url: str) -> bool:
@@ -408,7 +415,8 @@ async def _remove(conn: sqlite3.Connection, tg: Telegram, user: User, arg: str) 
     await tg.send(user.chat_id, f"Removed member {arg}." if ok else f"No member {esc(arg)} to remove.")
 
 
-CENSUS_USAGE = "Usage: /census, /census run, or /census drop <domain>."
+CENSUS_USAGE = "Usage: /census, /census run, /census drop <domain>, or /census restore <domain>."
+CENSUS_BUSY = "A census run is going. Drop it when the run has finished."
 CENSUS_NAMED = 10  # failed documents named in the finished message; the rest are counted
 
 # The census run going in the background, kept so it is not collected and so only one runs at a time.
@@ -421,8 +429,11 @@ def _census_finished(summary: census.RunSummary) -> str:
         named = ", ".join(esc(f) for f in summary.failed[:CENSUS_NAMED])
         more = len(summary.failed) - CENSUS_NAMED
         failed += f" ({named}{f' and {more} more' if more > 0 else ''})"
-    return (f"Census finished: {summary.graded} documents graded, {summary.unchanged} unchanged, {failed}, "
+    text = (f"Census finished: {summary.graded} documents graded, {summary.unchanged} unchanged, {failed}, "
             f"{summary.published} clauses published.")
+    if summary.skipped:
+        text += f" {summary.skipped} dropped service{'s' if summary.skipped != 1 else ''} skipped."
+    return text
 
 
 async def _run_census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, chat: int) -> None:
@@ -445,12 +456,19 @@ async def _run_census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, chat:
 
 
 async def _census_drop(conn: sqlite3.Connection, cl: Clients | None, tg: Telegram, chat: int, typed: str) -> None:
-    """Withdraw a domain's clauses from benchmarks, then delete its rows; nothing is deleted unless every
-    published clause was withdrawn."""
+    """Withdraw a domain's clauses from benchmarks, then delete its rows and remember the drop, so later
+    runs skip it; nothing is deleted or remembered unless every published clause was withdrawn. A listed
+    service with nothing graded yet is remembered too, so the next run does not grade what the owner dropped."""
     domain = census.site(typed.lower())
     rows = census.stored(conn, domain)
     if not rows:
-        await tg.send(chat, f"Nothing in the census for {esc(domain)}.")
+        listed = any(census.site(seed.terms) == domain for seed in census.SEEDS)
+        if listed and domain not in census.dropped(conn):
+            census.remember_drop(conn, domain)
+            await tg.send(chat, f"Nothing in the census for {esc(domain)} yet, so nothing was removed. Later runs "
+                                f"will skip it until /census restore {esc(domain)}.")
+        else:
+            await tg.send(chat, f"Nothing in the census for {esc(domain)}.")
         return
     withdrawn = 0
     pinecone = cl.pinecone if cl is not None else None
@@ -462,6 +480,7 @@ async def _census_drop(conn: sqlite3.Connection, cl: Clients | None, tg: Telegra
                                 "was dropped. Try again.")
             return
     removed = census.drop(conn, domain)
+    census.remember_drop(conn, domain)
     await tg.send(chat, f"Dropped {esc(domain)}: {len(removed)} rows removed, {withdrawn} clauses withdrawn "
                         "from benchmarks.")
 
@@ -485,11 +504,18 @@ async def _census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: Use
         census_task = asyncio.create_task(_run_census(conn, cl, tg, chat))
         listed = min(len(census.SEEDS), census.MAX_SERVICES)
         await tg.send(chat, f"Census started: {listed} services. I'll report as it goes.")
-    elif sub == "drop" and rest and " " not in rest:
+    elif sub in ("drop", "restore") and rest and " " not in rest:
         if census_task is not None and not census_task.done():
-            await tg.send(chat, "A census run is going. Drop it when the run has finished.")
+            await tg.send(chat, CENSUS_BUSY)
             return
-        await _census_drop(conn, cl, tg, chat, rest)
+        if sub == "drop":
+            await _census_drop(conn, cl, tg, chat, rest)
+            return
+        domain = census.site(rest.lower())
+        if census.forget_drop(conn, domain):
+            await tg.send(chat, f"Restored {esc(domain)}. The next /census run will grade it.")
+        else:
+            await tg.send(chat, f"{esc(domain)} was not dropped.")
     else:
         await tg.send(chat, esc(CENSUS_USAGE))
 

@@ -8,6 +8,7 @@ matters. The clause is always a section of the given text, never model output.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sqlite3
@@ -50,6 +51,9 @@ MAX_SERVICES = 100
 CONCURRENCY = 4
 PROGRESS_EVERY = 10
 MIN_PAGE_CHARS = 2_000
+MIN_PROSE_CHARS = 2_000   # of a page's text, at least this much must sit in lines of prose...
+PROSE_LINE_CHARS = 120    # ...lines this long or longer: a link hub, a sign-in wall or a script shell has none
+DROPPED_KEY = "census_dropped"  # kv: the domains /census drop removed, which later runs skip
 PENDING_SHA = ""  # a document saved before its clauses were all published: graded again next run
 
 # Flags that ask whether something is missing. A window without the relevant section looks as if the
@@ -237,9 +241,11 @@ def own_site(conn: sqlite3.Connection, url: str) -> str | None:
         return None
     domain = site(url)
     urls = [r["url"] for r in conn.execute("SELECT DISTINCT url FROM census WHERE domain = ?", (domain,))]
-    if not urls:
+    pages = [p for p in map(_page, urls) if p is not None]
+    # Only a host its own documents were read on: aws.amazon.com is not Amazon's consumer terms.
+    if not any(p[0] == page[0] for p in pages):
         return None
-    if not discover.is_user_content(url) or any(_page(u) == page for u in urls):
+    if not discover.is_user_content(url) or page in pages:
         return domain
     return None
 
@@ -272,6 +278,31 @@ def stored(conn: sqlite3.Connection, domain: str, role: str | None = None) -> li
 def graded_sha(conn: sqlite3.Connection, domain: str, role: str) -> str | None:
     row = conn.execute("SELECT sha FROM census WHERE domain = ? AND role = ? LIMIT 1", (domain, role)).fetchone()
     return row["sha"] if row else None
+
+
+def graded_name(conn: sqlite3.Connection, domain: str) -> str | None:
+    """The name the census graded a domain under (the newest grading's, should a seed be renamed)."""
+    row = conn.execute("SELECT name FROM census WHERE domain = ? ORDER BY graded_at DESC, rowid DESC LIMIT 1",
+                       (domain,)).fetchone()
+    return row["name"] if row else None
+
+
+def dropped(conn: sqlite3.Connection) -> set[str]:
+    """The domains /census drop removed: every later run skips them until they are restored."""
+    return set(json.loads(db.get_kv(conn, DROPPED_KEY) or "[]"))
+
+
+def remember_drop(conn: sqlite3.Connection, domain: str) -> None:
+    db.set_kv(conn, DROPPED_KEY, json.dumps(sorted(dropped(conn) | {domain})))
+
+
+def forget_drop(conn: sqlite3.Connection, domain: str) -> bool:
+    """Forget that a domain was dropped; False when it was not."""
+    now = dropped(conn)
+    if domain not in now:
+        return False
+    db.set_kv(conn, DROPPED_KEY, json.dumps(sorted(now - {domain})))
+    return True
 
 
 def drop(conn: sqlite3.Connection, domain: str) -> list[CensusRow]:
@@ -442,8 +473,16 @@ def service_card(conn: sqlite3.Connection, query: str) -> Outgoing | None:
     for r in found:
         scored = "{} ({:.1f}/3)".format(*_severity(r.severity)) if r.severity is not None else "not scored"
         head.append(f"🔴 {esc(label(r.flag))} — {scored}")
-    if not found:
-        head.append("🟢 None of the red flags I check for.")
+    # Every clean line is about a document that was read; one that was not is said to be unread.
+    read, flagged = {r.role for r in rows}, {r.role for r in found}
+    if "terms" not in read:
+        head.append("⚪ I couldn't read its terms, so I say nothing about them.")
+    elif "terms" not in flagged:
+        head.append("🟢 Terms: none of the red flags I check for.")
+    if "privacy" not in read:
+        head.append("⚪ Privacy policy: not graded.")
+    elif "privacy" not in flagged:
+        head.append("🟢 Privacy policy: none of the red flags I check for.")
     quotes = [f"<b>{esc(label(r.flag))}</b>: “{_quote(r.clause)}”" for r in found if r.clause]
 
     def card(quoted: list[str]) -> str:
@@ -505,11 +544,18 @@ async def unpublish(gw: Gateway, rows: list[CensusRow]) -> int:
 ROLE_WORDS = {"terms": ("terms", "agreement"), "privacy": ("privacy",)}
 
 
+def _prose_chars(text: str) -> int:
+    """How much of the text sits in lines of at least PROSE_LINE_CHARS characters."""
+    return sum(len(line) for line in (raw.strip() for raw in text.splitlines()) if len(line) >= PROSE_LINE_CHARS)
+
+
 def looks_like(role: str, text: str) -> bool:
-    """Whether a page is plausibly the document: long enough, and saying what it is at least three times.
-    A cookie wall, a login page or an error page served as a success fails this and is never graded."""
+    """Whether a page is plausibly the document: long enough, saying what it is at least three times, and
+    with a body of prose. A cookie wall, a login page, an error page served as a success, a legal hub that
+    only lists documents, or a script shell whose nav and footer say "Terms" fails this and is never graded."""
     lowered = text.lower()
-    return len(text) >= MIN_PAGE_CHARS and sum(lowered.count(w) for w in ROLE_WORDS[role]) >= 3
+    return (len(text) >= MIN_PAGE_CHARS and sum(lowered.count(w) for w in ROLE_WORDS[role]) >= 3
+            and _prose_chars(text) >= MIN_PROSE_CHARS)
 
 
 async def read_page(cl: Clients, url: str) -> str:
@@ -522,6 +568,7 @@ class RunSummary(BaseModel):
     unchanged: int = 0
     failed: list[str] = []
     published: int = 0
+    skipped: int = 0  # dropped services not read, graded or published
 
 
 async def _readable(cl: Clients, role: str, url: str) -> str | None:
@@ -597,10 +644,11 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
 
 async def run(conn: sqlite3.Connection, cl: Clients, seeds: Sequence[Seed], *,
               notify: Callable[[str], Awaitable[None]] | None = None) -> RunSummary:
-    """Grade the first MAX_SERVICES seeds, CONCURRENCY services at a time: terms first, then privacy.
-    A document that fails is listed and never stops the run; progress is reported every PROGRESS_EVERY."""
-    chosen = tuple(seeds)[:MAX_SERVICES]
-    summary, gate, done = RunSummary(), asyncio.Semaphore(CONCURRENCY), 0
+    """Grade the first MAX_SERVICES seeds, CONCURRENCY services at a time: terms first, then privacy. A
+    dropped seed is skipped: not read, graded, failed or published. A document that fails is listed and never stops the run; progress is reported every PROGRESS_EVERY."""
+    listed, skip = tuple(seeds)[:MAX_SERVICES], dropped(conn)
+    chosen = tuple(seed for seed in listed if site(seed.terms) not in skip)
+    summary, gate, done = RunSummary(skipped=len(listed) - len(chosen)), asyncio.Semaphore(CONCURRENCY), 0
 
     async def one(seed: Seed) -> None:
         nonlocal done

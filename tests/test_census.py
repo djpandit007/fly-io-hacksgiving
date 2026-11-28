@@ -161,6 +161,18 @@ def test_a_page_anyone_can_publish_is_not_the_services_own(conn):
     assert census.own_site(conn, "https://unknown.test/terms") is None                      # not in the census
 
 
+def test_another_host_of_a_census_domain_is_not_its_own_site(conn):
+    amazon = Seed("Amazon", "https://www.amazon.com/gp/help/customer/display.html?nodeId=1",
+                  "https://www.amazon.com/gp/help/customer/display.html?nodeId=2")
+    census.save(conn, amazon, "terms", amazon.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9)], at=AT)
+    google = Seed("Google", "https://policies.google.com/terms", "https://policies.google.com/privacy")
+    census.save(conn, google, "privacy", google.privacy, "s" * 64, [FlagGrade(flag="arbitration", p=0.1)], at=AT)
+    assert census.own_site(conn, "https://aws.amazon.com/agreement/") is None    # not Amazon's consumer terms
+    assert census.own_site(conn, "https://cloud.google.com/terms") is None
+    assert census.own_site(conn, "https://AMAZON.com/conditions") == "amazon.com"  # the host its terms are on
+    assert census.own_site(conn, "https://policies.google.com/terms") == "google.com"  # its privacy policy's host
+
+
 def test_saving_replaces_a_documents_rows_and_shares_add_up(conn):
     for name, severity in (("Acme", 2.8), ("Beta", 1.2), ("Gamma", 2.0), ("Delta", None)):
         put(conn, name, severity)
@@ -312,6 +324,24 @@ async def test_a_census_clause_is_never_a_precedent_the_member_accepted():
     assert [p.text for p in found] == ["Watched text."]
 
 
+@respx.mock
+async def test_a_dozen_census_clauses_never_crowd_out_a_watched_services_own():
+    census_matches = [{"id": f"census-spotify.com-terms-f{n}", "score": 0.99 - n / 100, "metadata": {
+        "service": "Spotify", "site": "spotify.com", "heading": f"Flag {n}", "text": f"Census {n}."}} for n in range(12)]
+    own = {"id": "chg-7", "score": 0.8, "metadata": {"service": "Spotify", "heading": "Disputes", "text": "Watched text."}}
+
+    def query(request):  # Pinecone returns at most topK matches, best first
+        top_k = json.loads(request.content)["topK"]
+        return httpx.Response(200, json={"matches": [*census_matches, own][:top_k]})
+
+    respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]}))
+    respx.post(QUERY).mock(side_effect=query)
+    gw = _pinecone()
+    found = await memory.similar(gw, "Disputes go to arbitration.", exclude_service="Acme", services=["Acme", "Spotify"])
+    await gw.aclose()
+    assert [p.text for p in found] == ["Watched text."]
+
+
 # --- Running the census ------------------------------------------------------------------------------
 
 TERMS = "## Terms\n" + "These terms are an agreement between you and us. " * 60
@@ -352,6 +382,23 @@ def test_looks_like_refuses_walls_and_wrong_pages():
     assert census.looks_like("terms", TERMS) and census.looks_like("privacy", PRIVACY)
     assert not census.looks_like("terms", "Please accept cookies to continue.")
     assert not census.looks_like("privacy", TERMS)   # long enough, but never says privacy
+
+
+def test_looks_like_refuses_a_legal_hub_a_script_shell_and_a_sign_in_wall():
+    links = ["Terms of Service", "User Agreement", "Merchant Agreement", "Privacy Notice", "Cookie Policy",
+             "Shopping Service Terms", "Card Agreement", "Seller Terms", "Developer Terms", "Partner Agreement"]
+    hub = "# Legal\n" + "\n".join(f"* [{t} ({country})](https://example.test/legal/{n})" for country in
+                                  ("US", "UK", "DE", "SE", "FR", "ES", "IT", "NL") for n, t in enumerate(links))
+    assert len(hub) > 4_000 and census.looks_like("terms", hub) is False
+    nav = "Home · Products · Pricing · Terms · Privacy · Careers · Contact\n"
+    footer = "© 2026 Acme Inc. Terms of Use | Privacy | Cookie settings | Terms of Sale\n"
+    banner = "We use cookies. By continuing you agree to our Terms and Privacy Policy. [Accept] [Reject]\n"
+    shell = (nav + "Loading…\nPlease enable JavaScript to view this page.\n" + footer + banner) * 12
+    assert len(shell) > 2_000 and not census.looks_like("terms", shell) and not census.looks_like("privacy", shell)
+    wall = ("Sign in to continue\nEmail or phone\nPassword\nForgot password?\n"
+            "By signing in you agree to our Terms of Service and acknowledge our Privacy Policy.\n"
+            "New here? Create an account · Help · Terms · Privacy\n") * 12
+    assert len(wall) > 2_000 and not census.looks_like("terms", wall) and not census.looks_like("privacy", wall)
 
 
 async def test_read_page_never_uses_the_scout(monkeypatch):
@@ -418,6 +465,24 @@ async def test_run_stops_at_one_hundred_services(conn, monkeypatch):
     serve(monkeypatch, TERMS, asked)
     await census.run(conn, CL, tuple(Seed(f"S{n}", f"https://s{n}.test/terms") for n in range(120)))
     assert len(asked) == 100
+
+
+async def test_a_dropped_service_is_skipped_until_it_is_restored(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+    asked = []
+    serve(monkeypatch, TERMS, asked)
+    seeds = (Seed("Acme", "https://www.acme.test/terms"), Seed("Beta", "https://beta.test/terms"))
+    census.remember_drop(conn, "acme.test")
+    assert census.dropped(conn) == {"acme.test"}
+    summary = await census.run(conn, CL, seeds)
+    assert (summary.graded, summary.failed, summary.skipped) == (1, [], 1)
+    assert asked == ["https://beta.test/terms"] and published == [("Beta", "terms")]
+    assert census.stored(conn, "acme.test") == []
+    assert census.forget_drop(conn, "acme.test") is True and census.forget_drop(conn, "acme.test") is False
+    asked.clear()
+    summary = await census.run(conn, CL, seeds)
+    assert (summary.graded, summary.unchanged, summary.skipped) == (1, 1, 0) and "https://www.acme.test/terms" in asked
 
 
 async def test_terms_found_elsewhere_are_graded_there_but_keyed_by_the_seed(conn, monkeypatch):
@@ -708,13 +773,56 @@ def test_service_card_by_name_or_domain(conn):
 def test_service_card_with_no_flags_or_an_unscored_one(conn):
     put(conn, "Mild")
     assert census.service_card(conn, "mild.test").text.splitlines() == [
-        "<b>Mild</b> · census of 29 Nov 2026", "🟢 None of the red flags I check for.",
-        "<i>Information, not legal advice.</i>",
+        "<b>Mild</b> · census of 29 Nov 2026", "🟢 Terms: none of the red flags I check for.",
+        "⚪ Privacy policy: not graded.", "<i>Information, not legal advice.</i>",
     ]
     seed = Seed("Keeper", "https://keeper.test/terms", "https://keeper.test/privacy")
     census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [FlagGrade(flag="indefinite_retention", p=0.9)], at=AT)
     lines = census.service_card(conn, "keeper").text.splitlines()
     assert lines[1] == "🔴 Keeps data indefinitely — not scored" and "<blockquote" not in "\n".join(lines)
+
+
+TERMS_UNREAD = "⚪ I couldn't read its terms, so I say nothing about them."
+TERMS_CLEAN = "🟢 Terms: none of the red flags I check for."
+PRIVACY_CLEAN = "🟢 Privacy policy: none of the red flags I check for."
+PRIVACY_UNGRADED = "⚪ Privacy policy: not graded."
+
+
+def test_service_card_never_calls_unread_terms_clean(conn):
+    seed = Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy")
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [FlagGrade(flag="ai_model_training", p=0.1)], at=AT)
+    assert census.service_card(conn, "acme").text.splitlines() == [
+        "<b>Acme</b> · census of 29 Nov 2026", TERMS_UNREAD, PRIVACY_CLEAN, "<i>Information, not legal advice.</i>",
+    ]
+
+
+def test_service_card_with_only_terms_says_its_privacy_policy_was_not_graded(conn):
+    seed = Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64,
+                [FlagGrade(flag="arbitration", p=0.9, clause="Acme arbitrates.", severity=2.0)], at=AT)
+    lines = census.service_card(conn, "acme").text.splitlines()
+    assert lines[:3] == ["<b>Acme</b> · census of 29 Nov 2026", "🔴 Binding arbitration — Worth knowing (2.0/3)",
+                         PRIVACY_UNGRADED]
+    assert lines[3].startswith("<blockquote expandable>") and TERMS_CLEAN not in lines
+
+
+def test_service_card_with_both_documents_graded_and_nothing_found(conn):
+    seed = Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.1)], at=AT)
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [FlagGrade(flag="ai_model_training", p=0.1)], at=AT)
+    assert census.service_card(conn, "acme").text.splitlines() == [
+        "<b>Acme</b> · census of 29 Nov 2026", TERMS_CLEAN, PRIVACY_CLEAN, "<i>Information, not legal advice.</i>",
+    ]
+
+
+def test_service_card_says_each_document_after_the_flags_and_before_the_clauses(conn):
+    seed = Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy")
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64,
+                [FlagGrade(flag="ai_model_training", p=0.9, clause="We train.", severity=2.0)], at=AT)
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.1)], at=AT)
+    lines = census.service_card(conn, "acme").text.splitlines()
+    assert lines[2] == TERMS_CLEAN and lines[3].startswith("<blockquote expandable>")
+    assert PRIVACY_CLEAN not in lines and PRIVACY_UNGRADED not in lines
 
 
 def test_service_card_escapes_the_name_and_the_clause(conn):

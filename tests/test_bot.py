@@ -320,7 +320,7 @@ async def test_watch_says_what_a_census_service_says_today(conn, tg, monkeypatch
 
     monkeypatch.setattr(agent, "subscribe", subscribe)
     await say(conn, tg, 1, "/watch https://acme.test/terms")
-    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b> today:"))
+    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b>'s own terms today:"))
     assert "🔴 binding arbitration (census, " in first and first.endswith("Now reading a year of its past versions…")
 
 
@@ -337,6 +337,63 @@ async def test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it(conn,
     monkeypatch.setattr(agent, "subscribe", subscribe)
     await say(conn, tg, 1, "/watch https://docs.google.com/document/d/abc/edit")
     assert seen and not any(" today: " in t for t in tg.to(1))   # watched, but never with Google's grades
+
+
+def _census_watch(conn, monkeypatch, seen):
+    async def subscribe(conn_, cl_, user, name, url, **kw):
+        seen.append((name, url))
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+
+
+async def test_watch_never_lends_a_services_grades_to_another_host_of_its_domain(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Amazon", "https://www.amazon.com/gp/help/customer/display.html?nodeId=1")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    seen = []
+    _census_watch(conn, monkeypatch, seen)
+    await say(conn, tg, 1, "/watch https://aws.amazon.com/agreement/")
+    assert seen and not any(" today: " in t for t in tg.to(1))   # AWS's agreement is not Amazon's consumer terms
+
+
+async def test_watch_names_the_census_service_for_another_page_on_its_host(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Valve <Steam> & Co", "https://store.steampowered.com/subscriber_agreement/")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    seen = []
+    _census_watch(conn, monkeypatch, seen)
+    await say(conn, tg, 1, "/watch https://store.steampowered.com/eula/1234_eula_0")
+    [line] = [t for t in tg.to(1) if " today: " in t]
+    assert line.startswith("<b>Valve &lt;Steam&gt; &amp; Co</b>'s own terms today: 🔴 binding arbitration (census, ")
+    assert line.endswith("\nNow reading a year of its past versions…")
+    assert seen[0][0] != "Valve <Steam> & Co"   # the watched page keeps its own name
+
+
+async def test_watch_sends_the_census_line_before_subscribing_and_goes_on_when_it_fails(conn, tg, monkeypatch, caplog):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    lines_before = []
+
+    async def subscribe(conn_, cl_, user, name, url, **kw):
+        lines_before.append(sum(" today: " in t for t in tg.to(1)))
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+    await say(conn, tg, 1, "/watch https://acme.test/terms")
+    assert lines_before == [1]
+    send = tg.send
+
+    async def failing(chat, text, **kw):
+        if " today: " in text:
+            raise RuntimeError("secret line")
+        return await send(chat, text, **kw)
+
+    monkeypatch.setattr(tg, "send", failing)
+    await say(conn, tg, 1, "/watch https://acme.test/privacy")
+    assert lines_before == [1, 1] and tg.to(1)[-1].startswith("Watching <b>Acme")
+    assert "RuntimeError" in caplog.text and "secret line" not in caplog.text
 
 
 # --- Progress while working --------------------------------------------------------------------------
@@ -1400,9 +1457,10 @@ async def test_census_drop_keeps_the_rows_when_a_clause_could_not_be_withdrawn(c
 
 async def test_census_usage_is_escaped(conn, tg):
     await say(conn, tg, 1, "/start owner-code")
-    for wrong in ("/census sweep", "/census drop", "/census run now"):
+    for wrong in ("/census sweep", "/census drop", "/census run now", "/census restore", "/census restore a b"):
         await say(conn, tg, 1, wrong)
-        assert tg.to(1)[-1] == "Usage: /census, /census run, or /census drop &lt;domain&gt;."
+        assert tg.to(1)[-1] == ("Usage: /census, /census run, /census drop &lt;domain&gt;, or "
+                                "/census restore &lt;domain&gt;.")
 
 
 async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch):
@@ -1419,8 +1477,81 @@ async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch
     await say(conn, tg, 1, "/census drop spotify.com")
     assert tg.to(1)[-1] == "A census run is going. Drop it when the run has finished."
     assert census.status(conn).services == 1
+    census.remember_drop(conn, "acme.test")
+    await say(conn, tg, 1, "/census restore acme.test")
+    assert tg.to(1)[-1] == "A census run is going. Drop it when the run has finished."
+    assert census.dropped(conn) == {"acme.test"}
     release.set()
     await bot.census_task
+
+
+async def test_a_dropped_service_is_skipped_by_later_runs_until_restored(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+    asked = []
+
+    async def read_page(cl_, url):
+        asked.append(url)
+        return "## Terms\n" + "These terms are an agreement between you and us. " * 60
+
+    async def grade(gw, name, role, text):
+        return [census.FlagGrade(flag="arbitration", p=0.9)]
+
+    monkeypatch.setattr(census, "read_page", read_page)
+    monkeypatch.setattr(census, "grade", grade)
+    spotify = census.Seed("Spotify", "https://www.spotify.com/us/legal/end-user-agreement/")
+    monkeypatch.setattr(census, "SEEDS", (spotify, census.Seed("Acme", "https://acme.test/terms")))
+    cl = SimpleNamespace(pinecone=None, ai=None)
+
+    async def owner(text):
+        await bot.handle(conn, cl, tg, Incoming(chat_id=1, name="Owner", text=text))
+
+    await owner("/census drop spotify.com")
+    assert tg.to(1)[-1].startswith("Dropped spotify.com: ")
+    await owner("/census run")
+    await bot.census_task
+    assert asked == ["https://acme.test/terms"] and census.stored(conn, "spotify.com") == []
+    assert tg.to(1)[-1] == ("Census finished: 1 documents graded, 0 unchanged, 0 failed, 0 clauses published. "
+                            "1 dropped service skipped.")
+    await owner("/census restore SPOTIFY.com")
+    assert tg.to(1)[-1] == "Restored spotify.com. The next /census run will grade it."
+    await owner("/census restore spotify.com")
+    assert tg.to(1)[-1] == "spotify.com was not dropped."
+    await owner("/census run")
+    await bot.census_task
+    assert spotify.terms in asked and census.stored(conn, "spotify.com") != []
+    assert tg.to(1)[-1] == "Census finished: 1 documents graded, 1 unchanged, 0 failed, 0 clauses published."
+
+
+async def test_finished_message_counts_dropped_services_skipped():
+    assert bot._census_finished(census.RunSummary(skipped=2)).endswith(
+        "0 clauses published. 2 dropped services skipped.")
+
+
+async def test_dropping_a_listed_service_the_census_has_not_graded_skips_it_later(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    monkeypatch.setattr(census, "SEEDS", (census.Seed("Spotify", "https://www.spotify.com/us/legal/end-user-agreement/"),))
+    await say(conn, tg, 1, "/census drop nope.test")
+    assert tg.to(1)[-1] == "Nothing in the census for nope.test." and census.dropped(conn) == set()
+    await say(conn, tg, 1, "/census drop spotify.com")
+    assert tg.to(1)[-1] == ("Nothing in the census for spotify.com yet, so nothing was removed. Later runs will "
+                            "skip it until /census restore spotify.com.")
+    assert census.dropped(conn) == {"spotify.com"}
+    await say(conn, tg, 1, "/census drop spotify.com")
+    assert tg.to(1)[-1] == "Nothing in the census for spotify.com."
+
+
+async def test_a_drop_that_could_not_withdraw_is_not_remembered(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+
+    async def unpublish(gw, rows):
+        return 0
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    await bot.handle(conn, SimpleNamespace(pinecone=object()), tg,
+                     Incoming(chat_id=1, name="Owner", text="/census drop spotify.com"))
+    assert tg.to(1)[-1].startswith("Couldn't withdraw") and census.dropped(conn) == set()
 
 
 async def test_a_cancelled_census_run_sends_nothing(conn, tg, monkeypatch):

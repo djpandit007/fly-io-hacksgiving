@@ -22,6 +22,7 @@ from app.metrics import dig
 EMBED_MODEL = "llama-text-embed-v2"  # 1024 dimensions
 MAX_CHARS = 6000                     # stay inside the embedding model's input limit
 METADATA_TEXT_CHARS = 2000           # Pinecone metadata is capped at 40 KB per vector
+CENSUS_CROWD = 24                    # extra matches asked for, so a service's census clauses never crowd out its own
 
 
 class Precedent(BaseModel):
@@ -143,7 +144,7 @@ async def similar(
         json={
             "namespace": settings.pinecone_namespace,
             "vector": values,
-            "topK": top_k + 3,
+            "topK": top_k + 3 + CENSUS_CROWD,
             "includeMetadata": True,
             "filter": {"service": {"$in": candidates}},
         },
