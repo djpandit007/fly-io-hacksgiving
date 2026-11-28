@@ -573,7 +573,9 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             if advocate.CONTRACTS.get(user.id, ref) is not None and advocate.advocate_ready(cl):
                 await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
                                             "This can take a minute or two.")
-            await advocate.redline_kit(conn, cl, tg, user, ref, tone)
+            async with progress.working(tg, user.chat_id, None) as w:
+                outcome = await advocate.redline_kit(conn, cl, tg, user, ref, tone, on_stage=w.stage)
+                w.failed = outcome != "ok"
         case taps.Tap("cd" | "ch" as action, change_id):
             found = inspector.watched_change(conn, user, int(change_id))
             if found is None:

@@ -92,7 +92,7 @@ class Advocate(FakeSwarm):
         super().__init__(results)
         self.conn = conn
 
-    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None):
+    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None, on_stage=None):
         metrics.swarm_event(self.conn, role, "egress_lock", "dns_locked")
         metrics.swarm_event(self.conn, role, "run", detail)
         if payload["kind"] == "email":  # a careless label: metrics must reduce it to a generic one

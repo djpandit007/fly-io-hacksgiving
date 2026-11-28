@@ -87,13 +87,15 @@ class FakeSwarm:
         self.results = results or {}
         self.ok = ok
         self.jobs: list[tuple[str, dict, list | None, str]] = []
+        self.stage_callbacks: list = []
 
     def available(self, role):
         return self.ok and role == "advocate"
 
-    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None):
+    async def run_job(self, role, payload, *, allow_hosts, detail="", args=(), timeout=None, on_stage=None):
         assert role == "advocate"
         self.jobs.append((payload["kind"], payload, allow_hosts, detail))
+        self.stage_callbacks.append(on_stage)
         result = self.results[payload["kind"]]
         return result(payload) if callable(result) else result
 
@@ -757,6 +759,14 @@ async def test_kit_sends_the_pdf_when_the_worker_renders_one(conn, members, monk
     assert await advocate.redline_kit(conn, SimpleNamespace(swarm=kit_swarm(monkeypatch, pdf=True), ai=None), tg, a, ref, "b") == "ok"
     assert [d["filename"] for d in tg.documents] == ["redline-lease.docx", "redline-lease.pdf"]
     assert "LibreOffice" not in "\n".join(tg.texts(11))
+
+
+async def test_redline_kit_hands_its_stage_callback_to_all_three_jobs(conn, members, monkeypatch):
+    a = members[0]
+    sw, tg, stages = kit_swarm(monkeypatch), FakeTelegram(), []
+    ref = held(a)
+    assert await advocate.redline_kit(conn, SimpleNamespace(swarm=sw, ai=None), tg, a, ref, "b", on_stage=stages.append) == "ok"
+    assert sw.kinds() == ["counterparty", "consumer", "kit"] and sw.stage_callbacks == [stages.append] * 3
 
 
 async def test_kit_rejects_unverified_quotes(conn, members, monkeypatch):

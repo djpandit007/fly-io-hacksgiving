@@ -1078,3 +1078,15 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "https://acme.test/terms")
     assert seen == [2]
+
+
+async def test_the_redline_tap_runs_inside_a_working_bubble(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def fake_kit(conn_, cl_, tg_, user, ref, tone, on_stage=None):
+        on_stage("⚖️ The other side's counsel is reading the contract…")
+        return "ok"
+
+    monkeypatch.setattr(bot.advocate, "redline_kit", fake_kit)
+    await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
+    assert ("draft", 1, "⚖️ The other side's counsel is reading the contract…") in tg.calls

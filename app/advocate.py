@@ -56,6 +56,7 @@ from app.db import ApprovalToken, User, one, transaction
 from app.discover import is_user_content, registrable_domain
 from app.llm import model_for
 from app.netguard import BlockedURL, resolve_public
+from app.progress import Stage, no_stage
 from app.telegram import Buttons, esc
 
 log = logging.getLogger(__name__)
@@ -1026,7 +1027,9 @@ def _validated[M: BaseModel](model: type[M], data: dict[str, Any]) -> M:
         raise swarm.SwarmError("bad_result") from exc
 
 
-async def _passes(cl: Any, entry: Contract, tone: str) -> tuple[list[Edit], NegotiationEmail] | None:
+async def _passes(
+    cl: Any, entry: Contract, tone: str, on_stage: Stage = no_stage,
+) -> tuple[list[Edit], NegotiationEmail] | None:
     """Pass 1 (counterparty) and pass 2 (consumer), each an isolated Advocate job; then quote
     verification and the Jev risk delta on the Gateway. None when no clause could be verified."""
     model = settings.writer_model
@@ -1037,7 +1040,8 @@ async def _passes(cl: Any, entry: Contract, tone: str) -> tuple[list[Edit], Nego
         "clauses": [{"flag": f, "meaning": playbooks.FLAG_EXPLANATIONS[f]} for f in flags],
         "hints": [{"flag": h.flag, "quote": h.text} for h in entry.hints],
     }
-    counter = _validated(CounterResult, await cl.swarm.run_job("advocate", job1, allow_hosts=idle, detail="counterparty_counsel"))
+    counter = _validated(CounterResult, await cl.swarm.run_job(
+        "advocate", job1, allow_hosts=idle, detail="counterparty_counsel", on_stage=on_stage))
     if not counter.ok:
         raise swarm.SwarmError("counterparty_failed")
     verified: dict[str, CounterItem] = {}
@@ -1050,7 +1054,8 @@ async def _passes(cl: Any, entry: Contract, tone: str) -> tuple[list[Edit], Nego
         "kind": "consumer", "model": model, "tone": tone,
         "clauses": [{"flag": i.flag, "quote": i.quote, "exploit": i.exploit} for i in verified.values()],
     }
-    advice = _validated(ConsumerResult, await cl.swarm.run_job("advocate", job2, allow_hosts=idle, detail="consumer_counsel"))
+    advice = _validated(ConsumerResult, await cl.swarm.run_job(
+        "advocate", job2, allow_hosts=idle, detail="consumer_counsel", on_stage=on_stage))
     if not advice.ok:
         raise swarm.SwarmError("consumer_failed")
     proposals = {i.flag: i for i in advice.items if i.flag in verified}
@@ -1079,7 +1084,9 @@ def _delta_line(e: Edit) -> str:
     return f"• <b>{name}</b>: rewritten (not scored)"
 
 
-async def redline_kit(conn: sqlite3.Connection, cl: Any, tg: Messenger, user: User, ref: str, tone_code: str) -> str:
+async def redline_kit(
+    conn: sqlite3.Connection, cl: Any, tg: Messenger, user: User, ref: str, tone_code: str, on_stage: Stage = no_stage,
+) -> str:
     """Generate and deliver a redline kit for a contract held in RAM. Returns the metric outcome.
 
     The contract is wiped from RAM once the Advocate has been asked for the kit, whether it succeeded or
@@ -1102,7 +1109,7 @@ async def redline_kit(conn: sqlite3.Connection, cl: Any, tg: Messenger, user: Us
     started = time.monotonic()
     outcome = "error"
     try:
-        found = await _passes(cl, entry, tone)
+        found = await _passes(cl, entry, tone, on_stage)
         if found is None or not found[0]:
             await tg.send(chat, "I couldn't pin down clauses to rewrite with confidence, so there's no kit this time. "
                                 f"Your contract has been cleared from memory.\n\n{DISCLAIMER}")
@@ -1113,7 +1120,8 @@ async def redline_kit(conn: sqlite3.Connection, cl: Any, tg: Messenger, user: Us
             "edits": [{"original": e.original, "replacement": e.replacement,
                        "comment": f"{e.flag.replace('_', ' ')}: {e.exploit} Proposed: {e.rationale}".strip()} for e in edits],
         }
-        kit = _validated(KitResult, await cl.swarm.run_job("advocate", job, allow_hosts=[], detail="redline_build"))
+        kit = _validated(KitResult, await cl.swarm.run_job(
+            "advocate", job, allow_hosts=[], detail="redline_build", on_stage=on_stage))
         docx = base64.b64decode(kit.docx_b64 or "", validate=True) if kit.ok else b""
         if not docx.startswith(b"PK") or len(docx) > MAX_KIT_BYTES or hashlib.sha256(docx).hexdigest() != kit.docx_sha256:
             await tg.send(chat, "The redline kit couldn't be built this time. Your contract has been cleared from memory.")
