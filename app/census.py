@@ -225,6 +225,8 @@ def save(conn: sqlite3.Connection, seed: Seed, role: str, url: str, sha: str, gr
     """Replace every row of one document, keyed by the domain of the seed's terms URL."""
     if role not in ROLE_DOMAIN:
         raise ValueError(f"the census grades only {sorted(ROLE_DOMAIN)}, not {role!r}")
+    if not grades:
+        raise ValueError("no grades to save: a document's stored grades are kept")
     domain, graded_at = site(seed.terms), (at or datetime.now(UTC)).isoformat()
     with db.transaction(conn):
         conn.execute("DELETE FROM census WHERE domain = ? AND role = ?", (domain, role))
@@ -300,8 +302,10 @@ def standing(conn: sqlite3.Connection, domain: str) -> list[CensusRow]:
 
 
 def standing_line(conn: sqlite3.Connection, domain: str) -> str | None:
-    """One line on where a service stands: its found terms flags, or none, and when it was graded."""
-    row = conn.execute("SELECT MAX(graded_at) AS graded_at FROM census WHERE domain = ?", (domain,)).fetchone()
+    """One line on where a service stands: its found terms flags, or none, and when they were graded.
+    None unless its terms were graded, so terms that were never read are never called clean."""
+    row = conn.execute("SELECT MAX(graded_at) AS graded_at FROM census WHERE domain = ? AND role = 'terms'",
+                       (domain,)).fetchone()
     if row["graded_at"] is None:
         return None
     flags = [FLAG_LABELS.get(r.flag, r.flag) for r in standing(conn, domain) if r.role == "terms"]

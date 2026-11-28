@@ -201,3 +201,18 @@ def test_a_url_with_no_host_is_no_census_service(conn):
     put(conn, "Acme", 2.8)
     assert census.own_site(conn, "not a url") is None
     assert census.own_site(conn, "") is None
+
+
+def test_no_standing_line_without_graded_terms(conn):
+    seed = Seed("Acme", "https://www.acme.test/terms", "https://www.acme.test/privacy")
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [FlagGrade(flag="ai_model_training", p=0.1)], at=AT)
+    assert census.standing_line(conn, "acme.test") is None  # its terms were never read, so never called gentle
+
+
+def test_save_refuses_no_grades_and_keeps_the_rows_it_has(conn):
+    put(conn, "Acme", 2.8)
+    seed = Seed("Acme", "https://www.acme.test/terms")
+    with pytest.raises(ValueError):
+        census.save(conn, seed, "terms", seed.terms, "t" * 64, [], at=AT)
+    assert census.graded_sha(conn, "acme.test", "terms") == "s" * 64
+    assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 2
