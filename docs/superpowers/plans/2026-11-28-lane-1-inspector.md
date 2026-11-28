@@ -416,7 +416,7 @@ git commit -m "Let a watcher open any past change as a full card"
 
 **Interfaces:**
 - Consumes: `Swarm.run_job(on_stage=)` (Task 1), `progress.working`.
-- Produces: `advocate.redline_kit(conn, cl, tg, user, ref, tone_code, on_stage: Stage = no_stage) -> str` and `_passes(cl, entry, tone, on_stage: Stage = no_stage)`; all three `run_job` calls receive `on_stage`.
+- Produces: `advocate.redline_kit(conn, cl, tg, user, ref, tone_code, on_stage: Stage = no_stage) -> str` and `_passes(cl, entry, tone, on_stage: Stage = no_stage)`; all three `run_job` calls receive `on_stage`. `progress.Working.quiet()` stops the bubble's refreshes and any pending stage line; `redline_kit` also takes `before_sending: Callable[[], None]` (default: does nothing) and calls it once before the first message it sends on any path.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -453,7 +453,7 @@ Expected: FAIL (`fake_kit` is called without `on_stage`, so `on_stage(...)` rais
 
 - [ ] **Step 3: Implement**
 
-Thread `on_stage` through `redline_kit` and `_passes`. In the `rt` arm, wrap the call in `async with progress.working(tg, user.chat_id, None) as w:` and set `w.failed = outcome != "ok"`. The kit's own messages are sent from inside the bubble; that is acceptable here because the function returns right after them.
+Thread `on_stage` through `redline_kit` and `_passes`. In the `rt` arm, when the kit is going to start (the same check that gates the "Building…" message), wrap the call in `async with progress.working(tg, user.chat_id, None) as w:`, pass `before_sending=w.quiet`, and set `w.failed = outcome != "ok"`. The kit sends its own messages from inside the bubble, so the bubble must fall silent before the first of them, or a refresh can redraw a stale stage line under the delivered kit. When the kit is not going to start, no bubble opens and the member sees only the refusal.
 
 - [ ] **Step 4: Run the whole suite**
 
