@@ -127,10 +127,10 @@ git commit -m "Close the public API pages"
 
 **Interfaces:**
 - Produces:
-  - `quota.NEW_SERVICES_PER_DAY = 5`, `quota.CHECKS_PER_DAY = 15`, `quota.QUESTIONS_PER_DAY = 30`.
-  - `quota.allowed(conn, user: User, name: str, limit: int) -> bool`: always `True` for the owner, with nothing counted; otherwise `quota.take(conn, name, user.id, limit)`. The names used are `new_service`, `check` and `question`.
+  - `quota.NEW_SERVICES_PER_DAY = 5`, `quota.CHECKS_PER_DAY = 15`, `quota.QUESTIONS_PER_DAY = 30`, `quota.MESSAGES_PER_DAY = 200`.
+  - `quota.allowed(conn, user: User, name: str, limit: int) -> bool`: always `True` for the owner, with nothing counted; otherwise `quota.take(conn, name, user.id, limit)`. The names used are `new_service`, `check`, `question` and `message`.
   - `agent.is_onboarded(conn, url: str) -> bool`: `find_service(conn, url)` exists and has at least one snapshot.
-  - `users.MAX_MEMBERS = 50` and `users.has_room(conn) -> bool` (fewer than `MAX_MEMBERS` users whose status is `active` or `pending`). `users.join_member` and `users.start_email_only_join` create nobody when there is no room; a member who already exists is returned as today.
+  - `users.MAX_MEMBERS = 50` and `users.has_room(conn) -> bool` (fewer than `MAX_MEMBERS` users whose status is `active`: an unconfirmed email join holds no seat, or anyone with the join code could fill the bot from made-up addresses). `users.join_member` and `users.start_email_only_join` create nobody when there is no room; a member who already exists is returned as today. A pending member is made active only if there is room at that moment; if there is none they are told the bot is full and stay pending.
 
 Where each applies, and the exact replies:
 
@@ -140,8 +140,11 @@ Where each applies, and the exact replies:
 | `handle`: a file, or a message with a link | always | `That's today's limit of 15 documents and links on this shared bot. It resets at midnight UTC.` |
 | `_ask`, for a non-empty question | always | `That's today's limit of 30 questions on this shared bot. It resets at midnight UTC.` (the metric outcome stays `ok`) |
 | `_start` with the right join code, for someone who is not a member, when there is no room | | `This Fine Print bot is full. Ask the person who runs it for a spot.` |
+| `handle`: every message and tap from a member, before anything else runs | always | `That's today's limit of 200 messages on this shared bot. It resets at midnight UTC.` Sent once a day; after that a message gets no reply and a tap is answered with the same words. |
 
 The numbers in the replies come from the constants. Email intake is not limited by this task.
+
+The ceiling on messages is the backstop for paths that spend provider money outside the three limits: a `/watch <name>` lookup runs before the address is known, `/wrapped` writes its dissent with a chat model, and drafting an opt-out reads the clause with one. Tests for it: with the constant patched to 2, a member's third message gets the notice, the fourth gets nothing, a tap past the ceiling is answered with the notice and runs nothing, and the owner is never counted. Tests for the cap: five unconfirmed email joins leave room for a Telegram joiner, and confirming one of them after the bot has filled leaves it pending.
 
 - [ ] **Step 1: Write the failing tests**
 
