@@ -14,3 +14,22 @@ def test_the_seed_list_is_usable():
             assert url.startswith("https://") and "." in (urlparse(url).hostname or "")
     sites = [registrable_domain(urlparse(s.terms).hostname) for s in SEEDS]
     assert len(set(sites)) == len(sites)  # the census keys a service by its terms page's registrable domain
+
+
+# Services whose terms page sits on a domain they control that does not carry their name.
+_DOMAIN_NAME_EXCEPTIONS = {
+    ("bluesky", "bsky"),
+    ("chatgpt", "openai"),
+    ("claude", "anthropic"),
+    ("grok", "x"),
+}
+
+
+def test_every_terms_page_is_on_a_domain_the_service_controls():
+    mismatched = []
+    for s in SEEDS:
+        label = registrable_domain(urlparse(s.terms).hostname).split(".")[0]
+        name = "".join(c for c in s.name.casefold() if c.isascii() and c.isalnum())
+        if label not in name and name not in label and (name, label) not in _DOMAIN_NAME_EXCEPTIONS:
+            mismatched.append((s.name, label))
+    assert mismatched == []

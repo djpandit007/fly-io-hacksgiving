@@ -2,7 +2,9 @@
 the URL of its privacy policy.
 
 The census keys each service by the registrable domain of its terms URL, so no two entries share one;
-of two products whose terms live on one company's domain, only the better known is listed. A wrong or
+of two products whose terms live on one company's domain, only the better known is listed. Every terms
+URL is on a domain the service itself controls (not a press or CDN host) and is never pinned to a dated
+version of the document, so the census grades what the service says today. A wrong or
 dead URL is caught when the census runs (a sanity check, then a search), not here.
 """
 
@@ -57,7 +59,6 @@ SEEDS: tuple[Seed, ...] = (
     Seed("Target", "https://www.target.com/c/terms-conditions/-/N-4sr7l", "https://www.target.com/c/target-privacy-policy/-/N-4sr7p"),
     Seed("Temu", "https://www.temu.com/terms-of-use.html", "https://www.temu.com/privacy-and-cookie-policy.html"),
     Seed("Shein", "https://us.shein.com/Terms-and-Conditions-a-399.html", "https://us.shein.com/Privacy-Security-Policy-a-282.html"),
-    Seed("AliExpress", "https://terms.alicdn.com/legal-agreement/terms/suit_bu1_aliexpress/suit_bu1_aliexpress201909171350_82407.html"),
     Seed("Shopify", "https://www.shopify.com/legal/terms", "https://www.shopify.com/legal/privacy"),
     Seed("DoorDash", "https://help.doordash.com/legal/document?type=cx-terms-and-conditions&region=US&locale=en-US", "https://help.doordash.com/legal/document?type=cx-privacy-policy&region=US&locale=en-US"),
     Seed("Instacart", "https://www.instacart.com/terms", "https://www.instacart.com/privacy"),
@@ -67,7 +68,6 @@ SEEDS: tuple[Seed, ...] = (
     Seed("Airbnb", "https://www.airbnb.com/help/article/2908", "https://www.airbnb.com/help/article/2855"),
     Seed("Booking.com", "https://www.booking.com/content/terms.html", "https://www.booking.com/content/privacy.html"),
     Seed("Expedia", "https://www.expedia.com/terms-of-service", "https://www.expedia.com/privacy"),
-    Seed("Tripadvisor", "https://tripadvisor.mediaroom.com/us-terms-of-use", "https://tripadvisor.mediaroom.com/us-privacy-policy"),
     Seed("Vrbo", "https://www.vrbo.com/legal/terms-and-conditions"),
     # Productivity
     Seed("Google", "https://policies.google.com/terms", "https://policies.google.com/privacy"),
@@ -83,7 +83,7 @@ SEEDS: tuple[Seed, ...] = (
     Seed("Grammarly", "https://www.grammarly.com/terms", "https://www.grammarly.com/privacy-policy"),
     Seed("Duolingo", "https://www.duolingo.com/terms", "https://www.duolingo.com/privacy"),
     Seed("Strava", "https://www.strava.com/legal/terms", "https://www.strava.com/legal/privacy"),
-    Seed("Yelp", "https://terms.yelp.com/tos/en_us/20200101_en_us/", "https://terms.yelp.com/privacy/en_us/20200101_en_us/"),
+    Seed("Yelp", "https://www.yelp.com/static?p=tos"),
     # AI assistants
     Seed("ChatGPT", "https://openai.com/policies/terms-of-use/", "https://openai.com/policies/privacy-policy/"),
     Seed("Claude", "https://www.anthropic.com/legal/consumer-terms", "https://www.anthropic.com/legal/privacy"),
