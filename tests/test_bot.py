@@ -1,5 +1,7 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
+import asyncio
+
 import httpx
 import pytest
 import respx
@@ -1083,10 +1085,25 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
 async def test_the_redline_tap_runs_inside_a_working_bubble(conn, tg, monkeypatch):
     await say(conn, tg, 1, "/start owner-code")
 
-    async def fake_kit(conn_, cl_, tg_, user, ref, tone, on_stage=None):
+    user_id = conn.execute("SELECT id FROM users WHERE chat_id = 1").fetchone()[0]
+    ref = "A" * 22
+    bot.advocate.CONTRACTS.put(user_id, object(), 1, key=ref)  # a contract is held, and
+    monkeypatch.setattr(bot.advocate, "advocate_ready", lambda cl: True)  # a worker is configured
+
+    async def fake_kit(conn_, cl_, tg_, user, ref, tone, on_stage=None, before_sending=None):
         on_stage("⚖️ The other side's counsel is reading the contract…")
+        await asyncio.sleep(0)
         return "ok"
 
     monkeypatch.setattr(bot.advocate, "redline_kit", fake_kit)
-    await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
+    try:
+        await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{ref}:b", message_id=5))
+    finally:
+        bot.advocate.CONTRACTS.pop(user_id, ref)
     assert ("draft", 1, "⚖️ The other side's counsel is reading the contract…") in tg.calls
+
+
+async def test_the_redline_tap_with_nothing_held_sends_no_draft(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
+    assert tg.called("draft") == [] and (1, bot.advocate.CONTRACT_GONE) in tg.sent

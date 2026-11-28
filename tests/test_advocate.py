@@ -769,6 +769,52 @@ async def test_redline_kit_hands_its_stage_callback_to_all_three_jobs(conn, memb
     assert sw.kinds() == ["counterparty", "consumer", "kit"] and sw.stage_callbacks == [stages.append] * 3
 
 
+class OrderedTelegram(FakeTelegram):
+    """Logs each outgoing message into a shared list, so a test can see what came before it."""
+
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+
+    async def send(self, chat, text, **kw):
+        self.log.append("send")
+        return await super().send(chat, text, **kw)
+
+    async def send_document(self, chat, filename, content, **kw):
+        self.log.append("document")
+        return await super().send_document(chat, filename, content, **kw)
+
+
+async def test_redline_kit_falls_quiet_once_before_its_first_message(conn, members, monkeypatch):
+    a = members[0]
+    order: list[str] = []
+    tg = OrderedTelegram(order)
+    cl = SimpleNamespace(swarm=kit_swarm(monkeypatch), ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "b", before_sending=lambda: order.append("quiet")) == "ok"
+    assert order[:2] == ["quiet", "document"] and order.count("quiet") == 1 and "send" in order
+
+
+async def test_a_refused_kit_falls_quiet_before_the_refusal(conn, members):
+    a = members[0]
+    order: list[str] = []
+    tg = OrderedTelegram(order)
+    cl = SimpleNamespace(swarm=None, ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "p", before_sending=lambda: order.append("quiet")) == "unavailable"
+    assert order == ["quiet", "send"] and tg.texts(11) == [advocate.UNAVAILABLE]
+
+
+async def test_a_failing_before_sending_never_changes_the_kit(conn, members, monkeypatch):
+    a = members[0]
+    tg = FakeTelegram()
+
+    def broken():
+        raise RuntimeError("bubble gone")
+
+    cl = SimpleNamespace(swarm=kit_swarm(monkeypatch), ai=None)
+    assert await advocate.redline_kit(conn, cl, tg, a, held(a), "b", before_sending=broken) == "ok"
+    assert [d["filename"] for d in tg.documents] == ["redline-lease.docx"]
+
+
 async def test_kit_rejects_unverified_quotes(conn, members, monkeypatch):
     a, _ = members
     ref = held(a)

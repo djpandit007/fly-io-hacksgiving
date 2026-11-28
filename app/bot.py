@@ -570,11 +570,13 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
         case taps.Tap("rt", ref, tone):
             await t.answer("On it…")
             await t.drop_buttons()
-            if advocate.CONTRACTS.get(user.id, ref) is not None and advocate.advocate_ready(cl):
-                await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
-                                            "This can take a minute or two.")
+            if advocate.CONTRACTS.get(user.id, ref) is None or not advocate.advocate_ready(cl):
+                await advocate.redline_kit(conn, cl, tg, user, ref, tone)  # sends the refusal; no bubble
+                return
+            await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
+                                        "This can take a minute or two.")
             async with progress.working(tg, user.chat_id, None) as w:
-                outcome = await advocate.redline_kit(conn, cl, tg, user, ref, tone, on_stage=w.stage)
+                outcome = await advocate.redline_kit(conn, cl, tg, user, ref, tone, on_stage=w.stage, before_sending=w.quiet)
                 w.failed = outcome != "ok"
         case taps.Tap("cd" | "ch" as action, change_id):
             found = inspector.watched_change(conn, user, int(change_id))

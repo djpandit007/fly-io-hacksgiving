@@ -666,6 +666,36 @@ class Messenger(Protocol):
                             mime: str = "application/octet-stream") -> int | None: ...
 
 
+def _nothing() -> None:
+    """Default `before_sending` for callers without a progress bubble."""
+
+
+class _QuietFirst:
+    """A Messenger that calls `before_sending` once, just before the first message goes out.
+
+    Best effort: if `before_sending` raises, the error is logged and the message is sent anyway."""
+
+    def __init__(self, tg: Messenger, before_sending: Callable[[], None]) -> None:
+        self.tg, self.before_sending, self.called = tg, before_sending, False
+
+    def _first(self) -> None:
+        if self.called:
+            return
+        self.called = True
+        try:
+            self.before_sending()
+        except Exception as exc:  # noqa: BLE001 — progress must never change the outcome
+            log.info("before_sending failed: %s", type(exc).__name__)
+
+    async def send(self, chat_id: int, text: str, **kw: Any) -> list[int]:
+        self._first()
+        return await self.tg.send(chat_id, text, **kw)
+
+    async def send_document(self, chat_id: int, filename: str, content: bytes, **kw: Any) -> int | None:
+        self._first()
+        return await self.tg.send_document(chat_id, filename, content, **kw)
+
+
 class EmailResult(BaseModel):
     ok: bool
     error: str = ""
@@ -1086,11 +1116,14 @@ def _delta_line(e: Edit) -> str:
 
 async def redline_kit(
     conn: sqlite3.Connection, cl: Any, tg: Messenger, user: User, ref: str, tone_code: str, on_stage: Stage = no_stage,
+    before_sending: Callable[[], None] = _nothing,
 ) -> str:
     """Generate and deliver a redline kit for a contract held in RAM. Returns the metric outcome.
 
     The contract is wiped from RAM once the Advocate has been asked for the kit, whether it succeeded or
-    not; it stays (until its 10 minutes are up) only when the Advocate is unavailable, so the member can retry."""
+    not; it stays (until its 10 minutes are up) only when the Advocate is unavailable, so the member can retry.
+    `before_sending` is called once, just before the first message the kit sends (a refusal or the kit)."""
+    tg = _QuietFirst(tg, before_sending)
     chat = user.chat_id
     entry: Contract | None = CONTRACTS.get(user.id, ref)
     if entry is None:
