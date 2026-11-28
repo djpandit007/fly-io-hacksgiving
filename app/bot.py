@@ -228,6 +228,8 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
             messages = [f"I couldn't find a terms page for {esc(arg)}. Send the full URL instead."]
         else:
             name = _name_for(urlparse(url).hostname or arg)
+            if line := _census_line(conn, name, url):
+                await tg.send(chat, line)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
             buttons = [[agent.unwatch_button(svc)]]
             watching = f"Watching <b>{esc(svc.name)}</b> — {esc(url)}\n{agent.documents_line(conn, svc)}"
@@ -240,6 +242,14 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
                 first = as_outgoing(messages[0])
                 messages[0] = first.model_copy(update={"text": f"{watching}\n\n{first.text}"})
     await _reply(conn, tg, chat, messages, reply_to, buttons)
+
+
+def _census_line(conn: sqlite3.Connection, name: str, url: str) -> str | None:
+    """What the census says of this page's service today, or None. Only the service's own page gets
+    its grades: a page anyone can publish on its platform (a Google Doc) is not its terms."""
+    domain = census.own_site(conn, url)
+    line = census.standing_line(conn, domain) if domain else None
+    return f"<b>{esc(name)}</b> today: {line}\nNow reading a year of its past versions…" if line else None
 
 
 async def _reply(

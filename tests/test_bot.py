@@ -292,6 +292,35 @@ async def test_watch_with_no_changes_makes_no_overview_call(conn, tg, monkeypatc
     assert "No material changes" in tg.to(2)[-1]
 
 
+async def test_watch_says_what_a_census_service_says_today(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+
+    async def subscribe(conn_, cl_, user, name, url, **kw):
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+    await say(conn, tg, 1, "/watch https://acme.test/terms")
+    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b> today:"))
+    assert "🔴 binding arbitration (census, " in first and first.endswith("Now reading a year of its past versions…")
+
+
+async def test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Google", "https://policies.google.com/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    seen = []
+
+    async def subscribe(conn_, cl_, user, name, url, **kw):
+        seen.append(url)
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+    await say(conn, tg, 1, "/watch https://docs.google.com/document/d/abc/edit")
+    assert seen and not any(" today: " in t for t in tg.to(1))   # watched, but never with Google's grades
+
+
 # --- Progress while working --------------------------------------------------------------------------
 
 async def test_link_check_shows_progress_and_replies_to_the_link(conn, tg, monkeypatch):
