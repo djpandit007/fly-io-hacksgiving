@@ -1265,3 +1265,31 @@ async def test_radar_for_one_service_or_one_not_in_the_census(conn, tg):
     assert tg.to(2)[-1] == "Nobody isn't in the census. /radar shows what is."
     await say(conn, tg, 2, "/radar a<b>&c")
     assert tg.to(2)[-1] == "A&lt;b&gt;&amp;c isn't in the census. /radar shows what is."
+
+
+async def test_census_drop_after_a_short_publish_withdraws_what_was_published(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    text = "## Terms\n" + "These terms are an agreement between you and us. " * 60
+
+    async def read_page(cl_, url):
+        return text
+
+    async def grade(gw, name, role, text_):
+        return [census.FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0)]
+
+    async def short(gw, name, domain, role, grades):
+        return 0
+
+    withdrawn = []
+
+    async def unpublish(gw, rows):
+        withdrawn.extend(r.flag for r in rows)
+        return len(rows)
+
+    for name, fake in (("read_page", read_page), ("grade", grade), ("publish", short), ("unpublish", unpublish)):
+        monkeypatch.setattr(census, name, fake)
+    cl = SimpleNamespace(pinecone=object(), ai=None)
+    summary = await census.run(conn, cl, (census.Seed("Spotify", "https://www.spotify.com/legal/terms"),))
+    assert summary.failed == ["Spotify (terms)"]
+    await bot.handle(conn, cl, tg, Incoming(chat_id=1, name="Owner", text="/census drop spotify.com"))
+    assert withdrawn == ["arbitration"] and census.status(conn).services == 0

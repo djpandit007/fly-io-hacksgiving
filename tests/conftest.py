@@ -47,7 +47,8 @@ def _no_census_run():
 
     bot.census_task = None
     yield
-    bot.census_task = None
+    left, bot.census_task = bot.census_task, None
+    assert left is None or left.done(), "a test left a census run going: await or cancel bot.census_task"
 
 
 @pytest.fixture(autouse=True)

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -538,7 +539,7 @@ async def test_a_gone_clause_is_withdrawn_before_the_save_and_the_publish(conn, 
     summary = await census.run(conn, CL, (seed,))
     old, new = census.sha(TERMS), census.sha(TERMS + "Changed.")
     assert (summary.graded, summary.published, summary.failed) == (1, 1, [])
-    assert order == [("unpublish", old), ("publish", old)]  # withdrawn, then published, before the save
+    assert order == [("unpublish", old), ("publish", "")]  # withdrawn, then tracked unhashed and published
     assert census.graded_sha(conn, "acme.test", "terms") == new
 
 
@@ -553,10 +554,60 @@ async def test_a_document_whose_clauses_were_not_all_published_is_not_saved(conn
     monkeypatch.setattr(census, "publish", short)
     first = await census.run(conn, CL, (seed,))
     assert (first.graded, first.published, first.failed) == (0, 0, ["Acme (terms)"])
-    assert census.stored(conn, "acme.test") == []
+    assert census.graded_sha(conn, "acme.test", "terms") == ""  # tracked, but not graded and current
     stub_grading(monkeypatch)  # Pinecone is back
     second = await census.run(conn, CL, (seed,))
     assert (second.graded, second.unchanged, second.published, second.failed) == (1, 0, 1, [])
+    assert census.graded_sha(conn, "acme.test", "terms") == census.sha(TERMS)
+
+
+async def test_a_clause_published_by_a_run_that_fell_short_is_withdrawn_when_it_is_gone(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    upserted, withdrawn = [], []
+
+    async def grade_both(gw, name, role, text):
+        return [FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0),
+                FlagGrade(flag="auto_renews", p=0.9, clause="r", severity=1.0)]
+
+    async def only_renewal(gw, name, domain, role, grades):  # auto_renews goes public, arbitration fails
+        upserted.extend(g.flag for g in grades if g.flag == "auto_renews")
+        return 1
+
+    async def unpublish(gw, rows):
+        withdrawn.extend(r.flag for r in rows)
+        return len(rows)
+
+    monkeypatch.setattr(census, "grade", grade_both)
+    monkeypatch.setattr(census, "publish", only_renewal)
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    first = await census.run(conn, CL, (seed,))
+    assert (first.graded, first.published, first.failed, upserted) == (0, 0, ["Acme (terms)"], ["auto_renews"])
+
+    stub_grading(monkeypatch)  # the next grading finds no clause for auto_renews
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    second = await census.run(conn, CL, (seed,))
+    assert (second.graded, second.published, second.failed) == (1, 1, [])
+    assert withdrawn == ["auto_renews"]
+    assert census.graded_sha(conn, "acme.test", "terms") == census.sha(TERMS)
+
+
+async def test_a_run_interrupted_before_publishing_is_graded_again(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+
+    async def interrupted(gw, name, domain, role, grades):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(census, "publish", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await census.run(conn, CL, (seed,))
+    assert census.graded_sha(conn, "acme.test", "terms") == "" and census.stored(conn, "acme.test")
+    stub_grading(monkeypatch)
+    again = await census.run(conn, CL, (seed,))
+    assert (again.graded, again.unchanged, again.published) == (1, 0, 1)
 
 
 # --- /radar ----------------------------------------------------------------------------------------

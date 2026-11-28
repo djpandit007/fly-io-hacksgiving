@@ -50,6 +50,7 @@ MAX_SERVICES = 100
 CONCURRENCY = 4
 PROGRESS_EVERY = 10
 MIN_PAGE_CHARS = 2_000
+PENDING_SHA = ""  # a document saved before its clauses were all published: graded again next run
 
 # Flags that ask whether something is missing. A window without the relevant section looks as if the
 # right were missing, so every window must agree; and an absence has no clause to quote.
@@ -541,9 +542,12 @@ def _located(rows: list[CensusRow]) -> list[CensusRow]:
 async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str, url: str,
                     summary: RunSummary) -> None:
     """Read, check, grade, store and publish one document. Its rows stay under the seed's own key even
-    when its text came from another page of the seed's site. With Pinecone, a clause that is gone is
-    withdrawn and every publishable clause is published before the new grades are saved; if either falls
-    short, nothing is saved, so the old sha stays and the next run grades and tries again."""
+    when its text came from another page of the seed's site.
+
+    With Pinecone, a clause that is gone is withdrawn first; then the new grades are saved with an empty
+    hash (PENDING_SHA), so every clause about to go public has a row to withdraw it by, while the
+    document still counts as not graded; then they are published, and only when every one was is the
+    real hash saved. Anything that falls short fails the document, and the next run grades it again."""
     found = await _locate(cl, seed, role, url)
     if found is None:
         summary.failed.append(f"{seed.name} ({role})")
@@ -554,6 +558,7 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
         summary.unchanged += 1
         return
     grades = await grade(cl.ai, seed.name, role, text)
+    published = 0
     if cl.pinecone is not None:
         now = {g.flag for g in grades if g.clause is not None and g.severity is not None}
         gone = [r for r in _located(stored(conn, domain, role)) if r.flag not in now]
@@ -561,6 +566,7 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
             log.warning("census could not withdraw every %s clause that is gone", role)
             summary.failed.append(f"{seed.name} ({role})")
             return
+        save(conn, seed, role, url, PENDING_SHA, grades)
         publishable = sum(g.clause is not None and g.severity is not None and g.flag in playbooks.FLAG_CATEGORY
                           for g in grades)
         published = await publish(cl.pinecone, seed.name, domain, role, grades)
@@ -568,9 +574,9 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
             log.warning("census could not publish every %s clause", role)
             summary.failed.append(f"{seed.name} ({role})")
             return
-        summary.published += published
     save(conn, seed, role, url, digest, grades)
     summary.graded += 1
+    summary.published += published
 
 
 async def run(conn: sqlite3.Connection, cl: Clients, seeds: Sequence[Seed], *,
