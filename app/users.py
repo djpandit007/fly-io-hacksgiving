@@ -145,7 +145,7 @@ def join_member(
 ) -> User | None:
     """Join with the join code by chat, or by (already trusted) email address. Idempotent.
 
-    None when the code is wrong, or when the member is new and the bot is full."""
+    None when the code is wrong, or when the bot is full and the member is new, pending or removed."""
     if not is_join_code(code):
         return None
     if chat_id is None and not email:
@@ -153,7 +153,8 @@ def join_member(
     email = email.strip().lower() if email else None
     existing = (by_chat(conn, chat_id) if chat_id is not None else None) or (by_email(conn, email) if email else None)
     if existing:
-        if existing.status == "pending" and not has_room(conn):
+        if existing.status != "active" and not has_room(conn):  # removed or pending: they need a seat
+            log.info("rejoin refused: the bot is full")
             return None
         if existing.status != "active":
             conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (existing.id,))

@@ -429,12 +429,12 @@ async def test_a_failed_slow_tap_arriving_answered_keeps_its_chat_message(conn, 
     assert tg.to(2)[before:] == ["Something went wrong: discovery down"] and answers(tg) == []
 
 
-async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg, monkeypatch):
-    from types import SimpleNamespace
-
+def fake_benchmark_providers(monkeypatch, peers: bool) -> list[str]:
+    """Fake embed, clause severity and peer query, recording each call; `peers` says whether the
+    query finds enough public services for a comparison. No real provider is reached."""
     from app import benchmark, judge, memory
 
-    calls = []
+    calls: list[str] = []
 
     async def embed(gw, text, kind, **kw):
         calls.append("embed")
@@ -445,18 +445,40 @@ async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg,
         return [2.0]
 
     async def benchmark_clause(gw, text, category, severity, **kw):
-        calls.append("benchmark")  # no peers found: the card goes out without a benchmark
+        calls.append("benchmark")
+        if peers:
+            return benchmark.Benchmark(
+                percentile=80.0, cohort_size=4, opt_out_share=0.25, comparable_services=["Peer A", "Peer B"]
+            )
+        return None  # too few peers: the card goes out without a benchmark
 
     monkeypatch.setattr(memory, "embed", embed)
     monkeypatch.setattr(judge, "clause_severity", clause_severity)
     monkeypatch.setattr(benchmark, "benchmark_clause", benchmark_clause)
+    return calls
+
+
+async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg, monkeypatch):
+    calls = fake_benchmark_providers(monkeypatch, peers=True)
     a, _b, _svc, change = seed(conn)
     cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
     await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
     assert calls == ["embed", "severity", "benchmark"]
     await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
     assert calls == ["embed", "severity", "benchmark"]
-    assert [t.startswith("<b>Acme</b> changed") for t in tg.to(a.chat_id)] == [True, True]
+    cards = tg.to(a.chat_id)
+    assert [t.startswith("<b>Acme</b> changed") for t in cards] == [True, True]
+    assert all("📊 More severe than 80%" in t for t in cards)
+
+
+async def test_an_open_with_no_comparison_asks_again_on_the_next_open(conn, tg, monkeypatch):
+    calls = fake_benchmark_providers(monkeypatch, peers=False)
+    a, _b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"] and change.id not in inspector.CARD_BENCHMARKS
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark", "severity", "benchmark"]  # the embedding stays cached
 
 
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):
@@ -1444,32 +1466,29 @@ async def test_the_intro_says_the_service_was_added_to_the_watchlist(conn, tg, m
 
 
 async def test_a_second_tap_for_the_same_change_calls_no_provider(conn, tg, monkeypatch):
-    from app import benchmark, judge, memory
-
     showcase(monkeypatch)
     real_company(conn)
     await say(conn, tg, 1, "/start owner-code")
-    calls = []
-
-    async def embed(gw, text, kind, **kwargs):
-        calls.append("embed")
-        return [0.1]
-
-    async def severity(gw, texts):
-        calls.append("severity")
-        return [2.0]
-
-    async def compare(*args, **kwargs):
-        calls.append("benchmark")   # too few peers: no benchmark line
-
-    monkeypatch.setattr(memory, "embed", embed)
-    monkeypatch.setattr(judge, "clause_severity", severity)
-    monkeypatch.setattr(benchmark, "benchmark_clause", compare)
+    calls = fake_benchmark_providers(monkeypatch, peers=True)
     cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
     await bot.handle(conn, cl, tg, demo_tap())
     assert calls == ["embed", "severity", "benchmark"]
     await bot.handle(conn, cl, tg, demo_tap())
-    assert calls == ["embed", "severity", "benchmark"] and "<i>Dispute resolution</i>" in tg.to(1)[-1]
+    assert calls == ["embed", "severity", "benchmark"]
+    assert "<i>Dispute resolution</i>" in tg.to(1)[-1] and "📊 More severe than 80%" in tg.to(1)[-1]
+
+
+async def test_a_showcase_tap_with_no_comparison_asks_again_on_the_next_tap(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    calls = fake_benchmark_providers(monkeypatch, peers=False)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"] and bot.SHOWCASE_BENCHMARKS == {}
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark", "severity", "benchmark"]  # the embedding stays cached
+    assert "<i>Dispute resolution</i>" in tg.to(1)[-1]
 
 
 async def test_a_card_that_cannot_be_built_subscribes_nobody_and_counts_an_error(conn, tg, monkeypatch):

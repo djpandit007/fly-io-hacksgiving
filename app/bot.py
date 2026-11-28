@@ -712,7 +712,12 @@ async def _showcase(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: U
             await tg.send(user.chat_id, NO_SHOWCASE)
             return "ok"
         svc, change = found
-        report = await agent.report_for(conn, cl, change, svc, user, SHOWCASE_VECTORS, SHOWCASE_BENCHMARKS)
+        try:
+            report = await agent.report_for(conn, cl, change, svc, user, SHOWCASE_VECTORS, SHOWCASE_BENCHMARKS)
+        finally:
+            # No comparison yet (a failure, or too few peers before the census): ask again on the next tap.
+            if change.id in SHOWCASE_BENCHMARKS and SHOWCASE_BENCHMARKS[change.id] is None:
+                del SHOWCASE_BENCHMARKS[change.id]
         card = agent.alert(report, svc)
         agent.watch_existing(conn, user, svc)
         await tg.send(user.chat_id, SHOWCASE_INTRO.format(name=esc(svc.name), effective_at=change.effective_at))

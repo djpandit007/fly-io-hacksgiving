@@ -106,6 +106,19 @@ def test_a_full_bot_takes_no_new_members_but_keeps_the_old(conn, monkeypatch):
     assert users.start_email_only_join(conn, "join-code", "late@example.com") is None
 
 
+def test_a_removed_member_rejoins_only_when_there_is_room(conn, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 2)
+    a = users.join_member(conn, "join-code", chat_id=1, name="A")
+    assert users.join_member(conn, "join-code", chat_id=2, name="B")
+    assert users.remove(conn, a.id)
+    assert users.join_member(conn, "join-code", chat_id=3, name="C")  # C takes A's seat
+    assert users.join_member(conn, "join-code", chat_id=1, name="A") is None
+    assert users.by_id(conn, a.id).status == "removed" and len(users.members(conn)) == 2
+    users.remove(conn, users.by_chat(conn, 3).id)  # a seat frees up: A may come back
+    back = users.join_member(conn, "join-code", chat_id=1, name="A")
+    assert back.id == a.id and back.status == "active"
+
+
 def test_unconfirmed_email_joins_hold_no_seat(conn, monkeypatch):
     monkeypatch.setattr(users, "MAX_MEMBERS", 2)
     addresses = [f"p{i}@example.com" for i in range(5)]
