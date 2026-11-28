@@ -29,7 +29,7 @@ from app import (
 from app.agent import Clients
 from app.config import settings
 from app.db import User
-from app.discover import find_terms_url
+from app.discover import display_name, find_terms_url
 from app.outgoing import Answer, Outgoing, as_outgoing
 from app.telegram import Buttons, Incoming, Telegram, esc, redact
 
@@ -132,8 +132,7 @@ def help_text(user: User) -> str:
 
 
 def _name_for(host: str) -> str:
-    host = host.removeprefix("www.")
-    return host.split(".")[-2].capitalize() if host.count(".") >= 1 else host
+    return display_name(host)
 
 
 def member_menu() -> list[tuple[str, str]]:

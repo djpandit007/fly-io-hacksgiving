@@ -106,3 +106,12 @@ async def test_bundle_from_a_name_uses_the_terms_finder(monkeypatch, public):
 
     monkeypatch.setattr(discover, "find_terms_url", find)
     assert await discover.discover_bundle("nobody") is None
+
+
+@pytest.mark.parametrize("host,name", [
+    ("www.youtube.com", "Youtube"), ("policies.google.com", "Google"), ("bbc.co.uk", "Bbc"),
+    ("www.amazon.co.uk", "Amazon"), ("acme.netlify.app", "Acme"), ("acme.pages.dev", "Acme"),
+    ("email.spotify.com", "Spotify"), ("t-mobile.com", "T-mobile"), ("notion", "Notion"),
+])
+def test_display_name_comes_from_the_registrable_domain(host, name):
+    assert discover.display_name(host) == name

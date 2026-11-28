@@ -14,7 +14,7 @@ from app import agent, mail, users
 from app.agent import Clients, plain
 from app.config import settings
 from app.db import User
-from app.discover import find_terms_url
+from app.discover import display_name, find_terms_url
 from app.discover import registrable_domain as _registrable
 from app.notify import FOOTER, Sender, deliver, send_outgoing
 from app.outgoing import Outgoing, as_outgoing
@@ -153,7 +153,7 @@ async def _terms_update(
     url = await find_terms_url(domain, cl)
     if not url:
         return [f"I couldn't find the terms page for {esc(domain)}. Send me the link and I'll watch it."]
-    svc, past = await agent.subscribe(conn, cl, user, domain.split(".")[0].capitalize(), url)
+    svc, past = await agent.subscribe(conn, cl, user, display_name(domain), url)
     cards: list[str | Outgoing] = [
         f"Now watching <b>{esc(svc.name)}</b> — {esc(svc.terms_url)}\n{agent.documents_line(conn, svc)}"
     ]

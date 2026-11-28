@@ -1050,3 +1050,7 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "https://acme.test/terms")
     assert seen == [2]
+
+
+def test_services_on_country_code_and_shared_hosts_get_their_own_name():
+    assert [bot._name_for(h) for h in ("www.amazon.co.uk", "acme.netlify.app", "www.youtube.com")] == ["Amazon", "Acme", "Youtube"]
