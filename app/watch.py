@@ -292,8 +292,10 @@ _CUT = " …"
 def redline_html(before: str, after: str, limit: int = 3200) -> str:
     """The redline as Telegram HTML: removed words struck through, added words bold, every word escaped.
 
-    At most `limit` characters in all (tags included); a cut redline ends with " …" inside the open tag,
-    which is then closed, so the markup always balances."""
+    At most `limit` characters in all (tags included). A cut redline ends with " …": inside the run it
+    cut, which is then closed, or after the last whole run when the cut falls on a run's first word, so
+    the markup always balances. Each word is kept only if that ending still fits after it, and a closed
+    run leaves room for " …" too."""
     a, b = _words(before), _words(after)
     runs: list[tuple[str, list[str]]] = []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
@@ -314,7 +316,9 @@ def redline_html(before: str, after: str, limit: int = 3200) -> str:
             escaped = html.escape(word)
             grown = size + (1 if body else 0) + len(escaped)
             if len(out) + len(head) + grown + len(_CUT) + len(end) > limit:
-                return out + head + " ".join(body) + (_CUT if body else _CUT.strip()) + end
+                if not body:  # no empty tags: end after the last whole run
+                    return out + _CUT if out else _CUT.strip()
+                return out + head + " ".join(body) + _CUT + end
             body.append(escaped)
             size = grown
         out += head + " ".join(body) + end

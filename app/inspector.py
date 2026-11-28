@@ -86,19 +86,20 @@ def how_checked(conn: sqlite3.Connection, change: Change, svc: Service) -> str:
         lines.append(_source_line(conn, change, svc, snap))
     if change.from_snap is not None and (prev := _snapshot(conn, change.from_snap)):
         lines.append(f"Compared with the version of {_utc(prev.taken_at):%d %b %Y}.")
-    v = agent.verdict_of(change)
-    if v is None:
+    # Only what Jev was asked and answered: each line needs its own stored value, never a default.
+    if change.material is None:
         lines.append("This change was not judged: no judge was configured.")
         return "\n".join(lines)
-    lines += [
-        "Jev's answers (TypeSafe's decision model):",
-        f"• Would you want to know? {_sure(v.material)}",
-        f"• About: {esc(v.category)}",
-        f"• Favours: {FAVOURS.get(v.favours, 'neither side')}",
-        f"• How much it matters: {judge.severity_label(v.severity)} ({v.severity:.1f} of 3)",
-        f"• A way to opt out? {_sure(v.opt_out)}",
-    ]
-    if v.partial:
+    lines += ["Jev's answers (TypeSafe's decision model):", f"• Would you want to know? {_sure(change.material)}"]
+    if change.category is not None:
+        lines.append(f"• About: {esc(change.category)}")
+    if change.favours in FAVOURS:
+        lines.append(f"• Favours: {FAVOURS[change.favours]}")
+    if change.severity is not None:
+        lines.append(f"• How much it matters: {judge.severity_label(change.severity)} ({change.severity:.1f} of 3)")
+    if change.opt_out is not None:
+        lines.append(f"• A way to opt out? {_sure(change.opt_out)}")
+    if change.partial:
         lines.append("• Large change: only part of it was judged.")
     lines.append(f"I alert when Jev is at least {settings.material_threshold:.0%} sure a change matters.")
     return "\n".join(lines)

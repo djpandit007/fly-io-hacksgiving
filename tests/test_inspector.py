@@ -1,5 +1,7 @@
 """The inspector: what a change alert's buttons show, built only from what is stored."""
 
+import random
+
 import pytest
 
 from app import agent, db, inspector, users
@@ -104,3 +106,31 @@ def test_diff_message_of_a_huge_change_fits_one_message(conn):
     [huge] = db.rows(db.Change, conn.execute("SELECT * FROM changes"))
     out = inspector.diff_message(conn, huge, svc)
     assert len(out) <= MAX_LEN and out.count("<b>") == out.count("</b>") and out.count("<s>") == out.count("</s>")
+
+
+def test_diff_message_with_a_long_escaped_name_and_heading_fits_one_message(conn):
+    _a, _b, svc, change = seed(conn)
+    rng = random.Random(7)
+    words = ["<", "&&", "a", "bb", "ccc", "dddd"]
+    for _ in range(80):
+        name = ("&<" * 100)[:rng.randint(1, 200)]
+        before = " ".join(rng.choice(words) for _ in range(rng.randint(400, 900)))
+        after = " ".join(rng.choice(words) for _ in range(rng.randint(400, 900)))
+        long = svc.model_copy(update={"name": name})
+        cut = change.model_copy(update={"heading": "<&" * 100, "before_text": before, "after_text": after})
+        out = inspector.diff_message(conn, cut, long)
+        assert len(out) <= MAX_LEN and out.endswith(inspector.DIFF_LEGEND), len(out)
+        assert out.count("<b>") == out.count("</b>") and out.count("<s>") == out.count("</s>")
+
+
+def test_how_checked_shows_only_answers_that_were_stored(conn):
+    _a, _b, svc, change = seed(conn)
+    conn.execute("UPDATE changes SET favours = NULL, opt_out = NULL WHERE id = ?", (change.id,))
+    [judged] = db.rows(db.Change, conn.execute("SELECT * FROM changes"))
+    assert inspector.how_checked(conn, judged, svc).splitlines()[3:] == [
+        "Jev's answers (TypeSafe's decision model):",
+        "• Would you want to know? yes, 91% sure",
+        "• About: arbitration",
+        "• How much it matters: Major (2.6 of 3)",
+        "I alert when Jev is at least 70% sure a change matters.",
+    ]
