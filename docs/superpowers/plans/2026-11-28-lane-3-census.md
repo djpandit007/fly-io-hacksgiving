@@ -91,17 +91,17 @@ git commit -m "List the popular services the census grades"
 **Interfaces:**
 - Consumes: `judge.red_flags`, `judge.nouls`, `judge.clause_severity`, `playbooks.battery`, `watch.sections`.
 - Produces:
-  - Constants: `FOUND = 0.7`, `ROLE_DOMAIN = {"terms": "consumer_tos", "privacy": "privacy_and_ai"}`, `WINDOW_CHARS = judge.MAX_DOCUMENT_CHARS`, `WINDOW_OVERLAP = 5_000`, `MAX_CANDIDATES = 3`, `CLAUSE_CHARS = 2_000`, `STATE_BUDGET_CHARS = 60_000`, and `FLAG_WORDS: dict[str, frozenset[str]]` with an entry for every flag of both batteries.
+  - Constants: `FOUND = 0.7`, `ROLE_DOMAIN = {"terms": "consumer_tos", "privacy": "privacy_and_ai"}`, `WINDOW_CHARS = judge.MAX_DOCUMENT_CHARS`, `WINDOW_OVERLAP = 5_000`, `MAX_CANDIDATES = 3`, `CLAUSE_CHARS = 2_000`, `STATE_BUDGET_CHARS = 60_000`, `ABSENCE_FLAGS = frozenset({"indefinite_retention", "no_deletion_right"})` (the flags that ask whether something is missing), and `FLAG_WORDS: dict[str, frozenset[str]]` with an entry for every flag of both batteries. A word of the text matches a list word when it starts with it, so the lists hold stems (`arbitrat`, `renew`, `cancel`) and leave out words found in most sections of any terms.
   - `census.FlagGrade(BaseModel)`: `flag: str`, `p: float`, `clause: str | None = None`, `severity: float | None = None`, `has_opt_out: bool = False`.
   - `census.windows(text: str) -> list[str]`: `[text]` when it fits in `WINDOW_CHARS`; otherwise slices of `WINDOW_CHARS` starting every `WINDOW_CHARS - WINDOW_OVERLAP` characters until the end is covered.
-  - `census.candidates(text: str, flag: str) -> list[str]`: up to `MAX_CANDIDATES` units of the text that share at least one word with `FLAG_WORDS[flag]`, most shared words first (document order on a tie), each cut to `CLAUSE_CHARS`. A unit is a `watch.sections` section rendered with its `.text`; when the text has fewer than three sections, units are its paragraphs (split on blank lines).
+  - `census.candidates(text: str, flag: str) -> list[str]`: up to `MAX_CANDIDATES` units of the text that share at least one word with `FLAG_WORDS[flag]`, most shared words first (document order on a tie). A unit is a `watch.sections` section rendered with its `.text`; when the text has fewer than three sections, units are its paragraphs (split on blank lines). A unit longer than `CLAUSE_CHARS` is divided at line breaks into consecutive pieces of at most `CLAUSE_CHARS`, each later piece of a section starting with that section's heading line; a single line longer than that is cut. So no candidate is longer than `CLAUSE_CHARS`, and each is ranked on exactly the text Jev will read.
   - `async census.grade(gw: Gateway | None, name: str, role: str, text: str) -> list[FlagGrade]`: one grade per flag of `playbooks.battery(ROLE_DOMAIN[role])`, in battery order.
 
 How `grade` works:
 
-1. For each window, `judge.red_flags(gw, title, window, battery)` with title `"{name} ({DOC_ROLE_LABELS[role]})"`; keep the highest answer per flag.
-2. For each flag with `p >= FOUND`, take its candidates. In **one** `judge.nouls(gw, state, questions)` call: `state` maps `"{flag}__{n}"` (n from 1) to the candidate text; for each there are two questions, keyed `"{flag}__{n}"` ("Does `{flag}__{n}` state this? " followed by the battery's question for the flag) and `"opt__{flag}__{n}"` ("Does `{flag}__{n}` give the reader a way to opt out of it, reject it or object to it?"). If the candidate texts total more than `STATE_BUDGET_CHARS`, drop every third candidate, then every second.
-3. A flag's clause is its candidate with the highest answer, if that answer is at least `FOUND`; `has_opt_out` is whether that candidate's `opt__` answer is at least `FOUND`. With no such candidate the flag stays found with `clause=None`.
+1. For each window, `judge.red_flags(gw, title, window, battery)` with title `"{name} ({DOC_ROLE_LABELS[role]})"`; keep the highest answer per flag, except for the flags in `ABSENCE_FLAGS`, which keep the lowest: a window that does not hold the relevant section looks as if the right were missing.
+2. For each flag with `p >= FOUND` that is not in `ABSENCE_FLAGS`, take its candidates. In **one** `judge.nouls(gw, state, questions)` call: `state` maps `"{flag}__{n}"` (n from 1) to the candidate text; for each there are two questions, keyed `"{flag}__{n}"` ("Does `{flag}__{n}` state this? " followed by the battery's question for the flag) and `"opt__{flag}__{n}"` ("Does `{flag}__{n}` give the reader a way to opt out of it, reject it or object to it?"). If the candidate texts total more than `STATE_BUDGET_CHARS`, drop every third candidate, then every second.
+3. A flag's clause is its candidate with the highest answer, if that answer is at least `FOUND`; `has_opt_out` is whether that candidate's `opt__` answer is at least `FOUND`. With no such candidate the flag stays found with `clause=None`. A flag in `ABSENCE_FLAGS` is never located, because an absence has no clause to quote: it stays found with `clause=None` and counts in shares only.
 4. One `judge.clause_severity(gw, clauses)` call scores the located clauses.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_census.py`
@@ -186,6 +186,44 @@ async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
     fake_jev(monkeypatch, {}, {})
     grades = await census.grade(None, "Acme", "privacy", DOC)
     assert [g.flag for g in grades] == list(playbooks.battery("privacy_and_ai"))
+
+
+async def test_grade_needs_every_window_to_agree_that_something_is_missing(monkeypatch):
+    fake_jev(monkeypatch, {}, {})
+    monkeypatch.setattr(census, "windows", lambda text: ["first", "second"])
+
+    async def red_flags(gw, title, text, battery):
+        return {k: (0.9 if text == "second" else 0.2) for k in battery}   # the second window holds none of the sections
+
+    monkeypatch.setattr(census.judge, "red_flags", red_flags)
+    grades = {g.flag: g.p for g in await census.grade(None, "Acme", "privacy", DOC)}
+    assert grades["no_deletion_right"] == grades["indefinite_retention"] == 0.2
+    assert grades["ai_model_training"] == 0.9
+
+
+async def test_grade_never_quotes_a_clause_for_something_missing(monkeypatch):
+    asked = []
+    fake_jev(monkeypatch, {"no_deletion_right": 0.9, "ai_model_training": 0.9}, {})
+
+    async def nouls(gw, state, questions):
+        asked.extend(questions)
+        return {k: 0.95 for k in questions}
+
+    monkeypatch.setattr(census.judge, "nouls", nouls)
+    doc = ("## 1. Your rights\nYou can access and correct your personal data.\n"
+           "## 2. AI\nWe train machine-learning models on your content.\n## 3. Contact\nWrite to us at any time.")
+    grades = {g.flag: g for g in await census.grade(None, "Acme", "privacy", doc)}
+    assert grades["no_deletion_right"] == census.FlagGrade(flag="no_deletion_right", p=0.9)
+    assert grades["ai_model_training"].clause.startswith("## 2. AI")
+    assert asked and not any("no_deletion_right" in key for key in asked)
+
+
+def test_a_long_section_is_divided_so_its_later_lines_can_be_found():
+    filler = "\n".join(f"Paragraph {n} is about your account and nothing else." for n in range(60))
+    doc = f"## 1. Account\n{filler}\nAll disputes go to binding arbitration.\n## 2. Fees\nFees are due monthly.\n## 3. Other\nNothing here."
+    [found] = census.candidates(doc, "arbitration")
+    assert found.startswith("## 1. Account\n") and found.endswith("binding arbitration.") and len(found) <= census.CLAUSE_CHARS
+    assert census.candidates("Your plan is renewed each year.", "auto_renews") == ["Your plan is renewed each year."]
 ```
 
 - [ ] **Step 2: Run and see them fail**
@@ -193,7 +231,7 @@ async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
 Run: `uv run pytest -q tests/test_census.py`
 Expected: FAIL (`ImportError: cannot import name 'census' from 'app'`).
 
-- [ ] **Step 3: Implement `app/census.py`** as specified. `FLAG_WORDS` holds six to ten lower-case words per flag (for example `arbitration`: arbitration, arbitrate, arbitrator, class, waive, waiver, dispute, disputes).
+- [ ] **Step 3: Implement `app/census.py`** as specified. `FLAG_WORDS` holds four to ten lower-case stems per flag (for example `arbitration`: arbitrat, waive, dispute, class).
 
 - [ ] **Step 4: Run the whole suite**
 

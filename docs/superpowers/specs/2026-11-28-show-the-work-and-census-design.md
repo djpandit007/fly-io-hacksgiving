@@ -235,7 +235,10 @@ failed and never graded.
 
 1. `judge.red_flags` with the battery for its role (`consumer_tos` for terms, `privacy_and_ai` for
    privacy). A document longer than Jev's limit is graded in windows and the highest answer per flag
-   is kept, so a clause near the end is not missed.
+   is kept, so a clause near the end is not missed. The two flags that ask whether something is
+   missing (no right to deletion, no limit on retention) are the exception: a window without the
+   relevant section looks as if the right were missing, so they need every window to agree, and
+   they are never given a clause.
 2. For each flag found, code picks up to three candidate sections (the section splitter in
    `app/watch.py`) by keyword overlap with a small word list per flag. `agent.CATEGORY_WORDS` is per
    category and too coarse: all six privacy flags share "data".
