@@ -53,3 +53,21 @@ def test_a_harshest_change_the_fonts_cannot_draw_is_left_out(style):
     undrawable = SAMPLE.model_copy(update={"harshest": "微信 · 服务条款"})
     assert card.render(undrawable, style) == card.render(SAMPLE.model_copy(update={"harshest": ""}), style)
     assert card.render(SAMPLE, style) != card.render(SAMPLE.model_copy(update={"harshest": ""}), style)
+
+
+def test_hours_are_rounded_before_they_are_worded():
+    def hours(h):
+        return card.lines(SAMPLE.model_copy(update={"hours": h}))[1]
+    assert hours(1.02) == "Reading them would take 1 hour."
+    assert hours(0.96) == "Reading them would take 1 hour."
+    assert hours(9.97) == "Reading them would take 10 hours."
+
+
+@pytest.mark.parametrize("room", [360, 420, 560, 700])
+def test_no_wrapped_row_ends_with_a_dot_or_splits_a_category(room):
+    f = card.font(card.SANS, 40)
+    text = "400 changes that mattered · 120 data sharing · 60 arbitration · 7 renewal"
+    rows = card.wrap(text, f, room)
+    assert len(rows) > 1 and not any(r.rstrip().endswith("·") for r in rows)
+    assert not any(r.endswith("data") for r in rows) and not any(r.startswith("sharing") for r in rows)
+    assert [w for r in rows for w in r.split() if w != "·"] == [w for w in text.split() if w != "·"]

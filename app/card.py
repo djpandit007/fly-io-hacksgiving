@@ -37,13 +37,14 @@ def _plural(n: int, word: str) -> str:
 
 
 def _hours(h: float) -> tuple[str, str]:
-    """The reading time in words, and as the receipt's short tally."""
-    if h >= 10:
-        n = str(math.floor(h + 0.5))
+    """The reading time in words, and as the receipt's short tally, from `h` rounded to a tenth."""
+    tenths = math.floor(h * 10 + 0.5)
+    if tenths >= 100:
+        n = str(math.floor(tenths / 10 + 0.5))
         return f"{n} hours", f"{n} HRS"
-    if h > 1:
-        return f"{h:.1f} hours", f"{h:.1f} HRS"
-    return ("1 hour", "1 HR") if h == 1 else ("under an hour", "<1 HR")
+    if tenths > 10:
+        return f"{tenths / 10:.1f} hours", f"{tenths / 10:.1f} HRS"
+    return ("1 hour", "1 HR") if tenths == 10 else ("under an hour", "<1 HR")
 
 
 def _items(stats: WrappedStats) -> list[tuple[str, str]]:
@@ -114,36 +115,57 @@ def cut(text: str, f: ImageFont.FreeTypeFont, room: float) -> str:
 
 
 _NUMBER = re.compile(r"[<\d][\d,.%]*")
+_WORD = re.compile(r"under an hour\S*|\S+", re.IGNORECASE)  # "under an hour" reads as one quantity
 
 
 def _units(text: str) -> list[str]:
-    """The words, glued where a break would read badly: a count stays with the word it counts, and
-    a ` · ` separator never starts a line."""
+    """The pieces a line may break between. A count stays with the word it counts, and each item
+    after a ` · ` (a category with its count, such as "· 120 data sharing") is one piece."""
+    head, *items = text.split(" · ")
     units: list[str] = []
     glue = False
-    for word in text.split():
-        if units and (glue or word == "·"):
+    for word in _WORD.findall(head):
+        if units and glue:
             units[-1] += " " + word
         else:
             units.append(word)
         glue = bool(_NUMBER.fullmatch(word))
-    return units
+    return units + [f"· {item}" for item in items]
 
 
-def wrap(text: str, f: ImageFont.FreeTypeFont, room: float) -> list[str]:
-    """Word wrap to `room` pixels, keeping a lone last word company and cutting anything that is
-    wider than the room on its own."""
+def _row(units: list[str]) -> str:
+    """A row of pieces as text: a row that starts with an item drops its `·`, as the break already
+    separates it from the item before."""
+    text = " ".join(units)
+    return text.removeprefix("· ")
+
+
+def _greedy(units: list[str], f: ImageFont.FreeTypeFont, room: float) -> list[list[str]]:
+    """Fill rows piece by piece, then keep a lone last piece company if it fits and the row above
+    keeps at least two pieces."""
     rows: list[list[str]] = []
-    for unit in _units(text):
-        if rows and width(" ".join([*rows[-1], unit]), f) <= room:
+    for unit in units:
+        if rows and width(_row([*rows[-1], unit]), f) <= room:
             rows[-1].append(unit)
         else:
             rows.append([unit])
-    if len(rows) > 1 and len(rows[-1]) == 1 and len(rows[-2]) > 1:
+    if len(rows) > 1 and len(rows[-1]) == 1 and len(rows[-2]) > 2:
         moved = [rows[-2][-1], *rows[-1]]
-        if width(" ".join(moved), f) <= room:
+        if width(_row(moved), f) <= room:
             rows[-2], rows[-1] = rows[-2][:-1], moved
-    return [cut(" ".join(r), f, room) for r in rows]
+    return rows
+
+
+def wrap(text: str, f: ImageFont.FreeTypeFont, room: float) -> list[str]:
+    """Word wrap to `room` pixels, cutting anything wider than the room on its own. A line with
+    items breaks before its first item when that costs no extra row, so the items read together."""
+    units = _units(text)
+    rows = _greedy(units, f, room)
+    first = next((i for i, u in enumerate(units) if u.startswith("· ")), 0)
+    if len(rows) > 1 and first:
+        split = _greedy(units[:first], f, room) + _greedy(units[first:], f, room)
+        rows = split if len(split) <= len(rows) else rows
+    return [cut(_row(r), f, room) for r in rows]
 
 
 def fitted(text: str, name: str, room: float, size: int, smallest: int = 12, tracking: float = 0) -> ImageFont.FreeTypeFont:
@@ -245,7 +267,7 @@ def _docket(stats: WrappedStats, body: int, extra: float) -> tuple[Image.Image, 
     for n, line in enumerate(lines(stats), 1):
         p.text((left, y), f"{n}.", f, red)
         y = p.rows(left + 56, y, wrap(line, f, right - left - 56), f, ink, lead) + body * 0.55 + extra
-    y = _harsh_line(p, stats, left + 56, y + 6, right - left - 56, SANS, faint)
+    y = _harsh_line(p, stats, left + 56, y + 6, right - left - 56, SANS, "#5E574C")
 
     # The dissent, signed.
     sig = font(SERIF_ITALIC, 64)
@@ -322,6 +344,7 @@ def _receipt_contents(p: Pen, stats: WrappedStats, body: int, left: float, right
         p.text((right, y), tally, bold, ink, "ra")
         y += body * 1.36 + body * 0.5
 
+    y += 12  # match the space under the rule above the items
     dashes(y)
     p.text((left, y + 30), "TOTAL", font(MONO_BOLD, 30), ink)
     p.text((left, y + 80), DISSENT.upper(), fitted(DISSENT.upper(), MONO_BOLD, right - left, 42), ink)
