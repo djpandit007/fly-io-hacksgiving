@@ -21,6 +21,7 @@ from app import (
     ledger,
     mail,
     metrics,
+    notify,
     playbooks,
     progress,
     quota,
@@ -65,10 +66,11 @@ DESCRIPTION = (
 )
 SHORT_DESCRIPTION = "Watches the fine print you agree to. Private: ask the operator for a join link."
 
-HELP_BUTTONS = [
+HELP_ROWS: Buttons = [
     [("👀 Watch a service", taps.build("h", "watch")), ("📋 My list", taps.build("h", "list"))],
     [("⏰ Deadlines", taps.build("h", "dl")), ("🔎 How checks work", taps.build("h", "how"))],
 ]
+SHOWCASE_BUTTON = ("🎬 See a real alert", taps.build("h", "demo"))
 HOW_CHECKS_WORK = (
     "<b>How checks work</b>\n\nSend me a link to terms, a PDF, a screenshot or a photo of a contract. I'll "
     "check it <b>before you agree</b>, with checks that fit the kind of document (a lease, a job offer, an app's "
@@ -106,10 +108,24 @@ OWNER_HELP = """
 
 WELCOME = """Welcome to <b>Fine Print</b>, {name}! 👋
 
+{tries}
+
 I read the terms you agree to and tell you when something that matters changes.
 {forward}
 Documents, links and questions you send are read by AI providers on the operator's accounts; I keep
 only the deadlines I extract and your watchlist. I give information, not legal advice."""
+
+TRIES = """{count} things to try:
+{showcase}• Tell me what you use, for example <i>/watch spotify</i>.
+• Send me a contract, a link or a screenshot before you agree to it."""
+TRY_SHOWCASE = "• Tap <b>See a real alert</b> to see a change a real company made, and what I can do about it.\n"
+SHOWCASE_INTRO = (
+    "This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. "
+    "Every button below is real, and nothing is ever sent without your tap."
+)
+NO_SHOWCASE = "There is no alert to show on this bot yet."
+# Fixed copy: the tap is already answered, and the exception's text is never shown.
+SHOWCASE_FAILED = "I couldn't open that alert just now. Try again in a moment."
 
 PRIVATE = "This is a private Fine Print bot: {hint}."
 MESSAGES_LIMIT = "That's today's limit of {n} messages on this shared bot. It resets at midnight UTC."
@@ -137,6 +153,17 @@ def _email_help() -> str:
 
 def help_text(user: User) -> str:
     return HELP.format(email=_email_help()) + (OWNER_HELP if user.is_owner else "")
+
+
+def help_buttons() -> Buttons:
+    """The help buttons, led by "See a real alert" when the owner names a showcase service."""
+    return ([[SHOWCASE_BUTTON]] if settings.showcase_service else []) + HELP_ROWS
+
+
+def _tries() -> str:
+    if settings.showcase_service:
+        return TRIES.format(count="Three", showcase=TRY_SHOWCASE)
+    return TRIES.format(count="Two", showcase="")
 
 
 def _name_for(host: str) -> str:
@@ -172,7 +199,7 @@ async def setup(conn: sqlite3.Connection, tg: Telegram) -> None:
 
 
 async def _send_help(tg: Telegram, user: User, prefix: str = "") -> None:
-    await tg.send(user.chat_id, prefix + help_text(user), buttons=HELP_BUTTONS)
+    await tg.send(user.chat_id, prefix + help_text(user), buttons=help_buttons())
 
 
 async def _ask_which_service(tg: Telegram, chat: int) -> None:
@@ -191,7 +218,7 @@ async def _suggest_or_point(tg: Telegram, chat: int, text: str) -> None:
         await tg.send(chat, f"Watch <b>{esc(label)}</b>?",
                       buttons=[[("Yes, watch it", taps.build("w", name)), ("No", taps.build("n"))]])
     else:
-        await tg.send(chat, POINTER, buttons=HELP_BUTTONS)
+        await tg.send(chat, POINTER, buttons=help_buttons())
 
 
 async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str) -> User | None:
@@ -207,7 +234,7 @@ async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str
             f"\nForward terms emails, receipts and contracts to <b>{esc(settings.agentmail_address)}</b> after /email.\n"
             if settings.agentmail_address else ""
         )
-        await tg.send(msg.chat_id, WELCOME.format(name=esc(msg.name or "there"), forward=forward))
+        await tg.send(msg.chat_id, WELCOME.format(name=esc(msg.name or "there"), tries=_tries(), forward=forward))
         await _send_help(tg, member)
         return member
     if users.is_join_code(arg) and not users.has_room(conn):
@@ -528,6 +555,9 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
         case taps.Tap("h", "watch"):
             await t.answer()
             await _ask_which_service(tg, user.chat_id)
+        case taps.Tap("h", "demo"):
+            await t.answer()
+            await _showcase(conn, cl, tg, user)
         case taps.Tap("w", name):
             await t.answer("On it…")
             await t.drop_buttons()  # one tap, one /watch
@@ -600,6 +630,26 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             await advocate.redline_kit(conn, cl, tg, user, ref, tone)
         case _:
             await t.answer(STALE_TAP)
+
+
+async def _showcase(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User) -> None:
+    """The "See a real alert" tap: watch the owner's showcase service and get one of its stored changes,
+    rendered by the same code as a live alert. No page is fetched and the change is not re-judged.
+
+    The tap is already answered, so a failure here is said in the chat with fixed copy."""
+    try:
+        found = agent.showcase_change(conn)
+        if found is None:
+            await tg.send(user.chat_id, NO_SHOWCASE)
+            return
+        svc, change = found
+        agent.watch_existing(conn, user, svc)
+        await tg.send(user.chat_id, SHOWCASE_INTRO.format(name=esc(svc.name), effective_at=change.effective_at))
+        report = await agent.report_for(conn, cl, change, svc, user, {}, {})
+        await notify.send_outgoing(conn, tg, user.chat_id, agent.alert(report, svc))
+    except Exception as exc:  # noqa: BLE001
+        log.error("showing the showcase alert failed: %s", type(exc).__name__)
+        await tg.send(user.chat_id, SHOWCASE_FAILED)
 
 
 async def _send_reply(tg: Telegram, chat: int, reply: advocate.Reply) -> None:

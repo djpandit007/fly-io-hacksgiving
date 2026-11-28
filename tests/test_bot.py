@@ -7,6 +7,7 @@ import pytest
 import respx
 
 from app import agent, bot, db, ledger, quota, users
+from app.config import Settings
 from app.outgoing import Outgoing
 from app.telegram import Incoming
 
@@ -439,9 +440,9 @@ async def test_member_claiming_ownership_later_gets_the_owner_menu(conn, tg):
 
 async def test_help_and_welcome_carry_buttons(conn, tg):
     await say(conn, tg, 2, "/start join-code")
-    assert tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.last(2)["buttons"] == bot.help_buttons()
     await say(conn, tg, 2, "/help")
-    assert tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.last(2)["buttons"] == bot.help_buttons()
 
 
 async def test_help_buttons_do_what_the_commands_do(conn, tg):
@@ -464,7 +465,7 @@ async def test_help_publishes_jurisdiction_and_redline(conn, tg):
     await say(conn, tg, 2, "/help")
     assert "/jurisdiction" in tg.to(2)[-1] and "/redline" in tg.to(2)[-1] and "/members" not in tg.to(2)[-1]
     assert "/dashboard" not in tg.to(2)[-1]
-    labels = {label for row in bot.HELP_BUTTONS for label, _ in row}
+    labels = {label for row in bot.help_buttons() for label, _ in row}
     assert labels == {"👀 Watch a service", "📋 My list", "⏰ Deadlines", "🔎 How checks work"}
 
 
@@ -816,7 +817,7 @@ async def test_statement_is_not_sent_to_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "my password is hunter2")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons()
     assert asked == []
 
 
@@ -848,7 +849,7 @@ async def test_greeting_gets_pointer_not_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "thanks")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons()
     assert asked == []
 
 
@@ -1149,3 +1150,116 @@ async def test_a_member_past_the_daily_message_ceiling_is_told_once_then_ignored
     for _ in range(4):                           # the owner is never counted
         await say(conn, tg, 1, "/list")
     assert len(tg.to(1)) == owner_sent + 4
+
+
+CL = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+
+
+def showcase(monkeypatch, name="Spotify"):
+    custom = Settings(_env_file=None, showcase_service=name)
+    monkeypatch.setattr(bot, "settings", custom)
+    monkeypatch.setattr(agent, "settings", custom)
+
+
+def real_company(conn, opt_outs=(0.9, 0.1)):
+    """Spotify with two material changes: 'Dispute resolution' in March, then 'Pricing' in June."""
+    svc = agent.add_service(conn, "Spotify", "https://www.spotify.com/legal/end-user-agreement/")
+    conn.execute("INSERT INTO snapshots (service_id, taken_at, origin, sha, text) VALUES (?, ?, 'ota', 'a', 't')", (svc.id, db.now()))
+    snap = conn.execute("SELECT id FROM snapshots").fetchone()["id"]
+    for heading, opt_out, at in (("Dispute resolution", opt_outs[0], "2026-03-03T00:00:00+00:00"),
+                                 ("Pricing", opt_outs[1], "2026-06-01T00:00:00+00:00")):
+        conn.execute(
+            "INSERT INTO changes (service_id, from_snap, to_snap, detected_at, effective_at, heading, kind, before_text, after_text,"
+            " material, category, opt_out, severity, favours, summary) VALUES (?, ?, ?, ?, ?, ?, 'modified', 'x', 'y', 0.9, 'arbitration', ?, 2.7, 'company', 's')",
+            (svc.id, snap, snap, at, at, heading, opt_out))
+    return svc
+
+
+def demo_tap():
+    return Incoming(chat_id=1, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5)
+
+
+async def test_the_showcase_button_appears_only_when_a_service_is_named(conn, tg, monkeypatch):
+    assert bot.help_buttons()[0][0][0] != "🎬 See a real alert"
+    showcase(monkeypatch)
+    assert bot.help_buttons()[0] == [("🎬 See a real alert", "v1:h:demo")]
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    assert "Three things to try:" in tg.to(2)[0] and tg.last(2)["buttons"][0] == [("🎬 See a real alert", "v1:h:demo")]
+
+
+async def test_see_a_real_alert_opens_the_newest_change_that_offers_an_opt_out(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    svc = real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    intro, card = tg.messages[-2], tg.messages[-1]
+    assert intro["text"].startswith("This is a real change <b>Spotify</b> made to its terms on 03 Mar 2026.")
+    assert "<i>Dispute resolution</i>" in card["text"]
+    assert "✉️ Review & Draft Opt-Out" in [label for row in card["buttons"] for label, _ in row]
+    assert [s.id for s in agent.services_for(conn, users.owner(conn).id)] == [svc.id]
+
+
+async def test_see_a_real_alert_falls_back_to_the_newest_material_change(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn, opt_outs=(0.1, 0.1))
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert "on 01 Jun 2026." in tg.messages[-2]["text"] and "<i>Pricing</i>" in tg.messages[-1]["text"]
+
+
+async def test_see_a_real_alert_with_nothing_to_show(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert tg.to(1)[-1] == "There is no alert to show on this bot yet."
+
+
+async def test_the_welcome_offers_two_things_to_try_without_a_showcase(conn, tg, monkeypatch):
+    showcase(monkeypatch, name="")
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    assert "Two things to try:" in tg.to(2)[0] and "See a real alert" not in tg.to(2)[0]
+    assert "<i>/watch spotify</i>" in tg.to(2)[0]
+
+
+async def test_see_a_real_alert_watches_the_service_once_and_matches_its_name_ignoring_case(conn, tg, monkeypatch):
+    showcase(monkeypatch, name="sPOTIFY")
+    svc = real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")   # the owner adopts Spotify, so a newcomer is chat 2
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    assert agent.services_for(conn, member.id) == []
+    for _ in range(2):
+        await bot.handle(conn, CL, tg, Incoming(chat_id=2, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5))
+    first_intro, first_card, intro, card = tg.to(2)[-4:]
+    assert (intro, card) == (first_intro, first_card) and "<i>Dispute resolution</i>" in card
+    assert [s.id for s in agent.services_for(conn, member.id)] == [svc.id]
+    assert not quota.exhausted(conn, member, "new_service", 1)   # costs none of today's new services
+
+
+async def test_see_a_real_alert_picks_the_most_watched_service_of_that_name(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    quiet = agent.add_service(conn, "Spotify", "https://quiet.test/terms")    # same name, first id, no watchers
+    conn.execute("UPDATE services SET name = 'spotify' WHERE id = ?", (quiet.id,))
+    svc = real_company(conn)
+    watch(conn, users.by_chat(conn, 2), url=svc.terms_url)
+    found = agent.showcase_change(conn)
+    assert found is not None and found[0].id == svc.id
+
+
+async def test_a_showcase_that_fails_after_the_tap_is_answered_says_so_plainly(conn, tg, monkeypatch, caplog):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("secret <details>")
+
+    monkeypatch.setattr(agent, "report_for", broken)
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert tg.to(1)[-1] == "I couldn't open that alert just now. Try again in a moment."
+    assert not any("secret" in t for t in tg.to(1))
+    assert "RuntimeError" in caplog.text and "secret" not in caplog.text
