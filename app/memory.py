@@ -56,7 +56,10 @@ class ClauseMetadata(BaseModel):
     scale: str = ""
     favours: str = "neutral"
     has_opt_out: bool = False
-    public: bool = True  # only public services' clauses are ever upserted; private uploads are query-only
+    # Public services' clauses only; a member's private upload is query-only. False for a census clause
+    # that was dropped, so benchmarks (which filter on public: true) stop counting it.
+    public: bool = True
+    site: str = ""  # a census clause's registrable domain, so a service is never compared with itself
 
 
 class Match(BaseModel):
@@ -94,13 +97,16 @@ async def embed(
 async def remember(
     gw: Gateway, clause_id: str, service: str, heading: str, text: str, category: str, *,
     domain: str = "consumer_tos", severity: float = 0.0, scale: str = "", favours: str = "neutral",
-    has_opt_out: bool = False,
+    has_opt_out: bool = False, site: str = "", public: bool = True,
 ) -> None:
-    """Index a public service's material clause. Never called for a member's private document."""
+    """Index a public service's material clause. Never called for a member's private document.
+
+    `public=False` re-upserts a clause that must stop counting in benchmarks (a dropped census service)."""
     values = await embed(gw, text, "passage")
     meta = ClauseMetadata(
         service=service, heading=heading, category=category, text=text[:METADATA_TEXT_CHARS],
-        domain=domain, severity=severity, scale=scale, favours=favours, has_opt_out=has_opt_out, public=True,
+        domain=domain, severity=severity, scale=scale, favours=favours, has_opt_out=has_opt_out, public=public,
+        site=site,
     )
     await gw.post(
         _index_path("vectors/upsert"),

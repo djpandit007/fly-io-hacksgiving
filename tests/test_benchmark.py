@@ -48,8 +48,26 @@ def test_benchmark_over_a_full_cohort():
     found = from_matches(matches(12, opt_out=False), severity=2.0)
     # severities 0, 0.25, ..., 2.75: eight are below 2.0
     assert found == Benchmark(percentile=100 * 8 / 12, cohort_size=12, opt_out_share=0.0,
-                              comparable_services=["S0", "S1", "S2"])
-    assert "More severe than 67% of comparable arbitration clauses across 12 public services." == found.line("arbitration")
+                              gentler=["S0", "S1", "S2"])
+    assert found.line("arbitration") == (
+        "More severe than 67% of comparable arbitration clauses across 12 public services. Gentler: S0, S1, S2.")
+
+
+def test_a_services_own_census_clause_is_left_out_by_site():
+    own = memory.Match.model_validate({"id": "census-spotify.com-terms-arbitration", "score": 0.99, "metadata": {
+        "service": "Spotify AB", "site": "spotify.com", "category": "arbitration", "severity": 3.0, "scale": "clause", "public": True}})
+    assert from_matches([own, *matches(10)], severity=2.0, exclude_service="Spotify", exclude_site="spotify.com").cohort_size == 10
+    assert from_matches([own, *matches(10)], severity=2.0, exclude_service="Spotify").cohort_size == 11
+
+
+def test_no_gentler_services_when_this_clause_is_the_gentlest():
+    found = from_matches(matches(12), severity=0.0)
+    assert found.gentler == [] and found.line("arbitration").endswith("across 12 public services.")
+
+
+def test_a_cohort_can_cover_the_whole_census():
+    assert benchmark.TOP_K >= 200
+    assert from_matches(matches(120), severity=2.0).cohort_size == 120
 
 
 def test_small_cohort_is_omitted_not_guessed():
@@ -100,7 +118,7 @@ async def test_benchmark_clause_only_queries_public_clauses_of_the_category():
     await gw.aclose()
     assert found and found.cohort_size == 12
     body = json.loads(query.calls.last.request.content)
-    assert body["topK"] == 50 and body["filter"] == {"public": True, "category": "arbitration", "scale": "clause"}
+    assert body["topK"] == benchmark.TOP_K and body["filter"] == {"public": True, "category": "arbitration", "scale": "clause"}
     assert not upsert.called
 
 
@@ -193,3 +211,25 @@ async def test_benchmark_failure_never_blocks_an_alert(tmp_path):
     report = await agent.report_for(conn, cl, change, svc, a, {}, {})
     await cl.aclose()
     assert report.benchmark is None and "📊" not in report.to_html()
+
+
+@respx.mock
+async def test_an_alert_never_compares_a_service_with_its_own_census_clause(tmp_path):
+    from app import users
+
+    conn = db.connect(tmp_path / "e.db")
+    a = users.join_member(conn, "join-code", chat_id=1, name="A")
+    svc = agent.add_service(conn, "Acme", "https://www.acme.test/terms")
+    change = _change(svc, 3, "3. Arbitration", "Disputes go to binding arbitration.", "arbitration", 2.6)
+    own = {"id": "census-acme.test-terms-arbitration", "score": 0.99, "metadata": {
+        "service": "Acme Inc", "site": "acme.test", "category": "arbitration", "severity": 0.0, "scale": "clause",
+        "public": True}}
+    respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]}))
+    respx.post(JEV).mock(side_effect=jev_with_clause_severity(2.0))
+    respx.post(QUERY).mock(return_value=httpx.Response(200, json={
+        "matches": [own, *(match(f"S{i}", 0.5 + i * 0.25) for i in range(12))]}))
+    cl = agent.Clients()
+    report = await agent.report_for(conn, cl, change, svc, a, {}, {})
+    await cl.aclose()
+    assert report.benchmark.cohort_size == 12 and report.benchmark.gentler == ["S0", "S1", "S2"]
+    assert "Acme Inc" not in report.to_html()

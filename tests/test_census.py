@@ -1,10 +1,18 @@
+import json
 from datetime import UTC, datetime
 
+import httpx
 import pytest
+import respx
 
 from app import agent, census, db, playbooks
 from app.census import FlagGrade
 from app.census_seed import Seed
+from app.config import Provider
+from app.gateway import Gateway
+
+EMBED = "https://pinecone.test/embed"
+UPSERT = "https://pinecone.test/indexes/fine-print/vectors/upsert"
 
 DOC = "\n".join([  # noqa: FLY002 -- one line per heading and body reads as the document does
     "## 1. Your account", "You must keep your password safe.",
@@ -216,3 +224,22 @@ def test_save_refuses_no_grades_and_keeps_the_rows_it_has(conn):
         census.save(conn, seed, "terms", seed.terms, "t" * 64, [], at=AT)
     assert census.graded_sha(conn, "acme.test", "terms") == "s" * 64
     assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 2
+
+
+@respx.mock
+async def test_publish_upserts_only_located_scored_clauses(conn):
+    respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]}))
+    upsert = respx.post(UPSERT).mock(return_value=httpx.Response(200, json={"upsertedCount": 1}))
+    gw = Gateway(Provider(name="pinecone", base_url="https://pinecone.test", key="k", auth_header="Api-Key", auth_prefix=""))
+    grades = [FlagGrade(flag="arbitration", p=0.9, clause="All disputes go to arbitration.", severity=2.4, has_opt_out=True),
+              FlagGrade(flag="auto_renews", p=0.9), FlagGrade(flag="hard_to_cancel", p=0.1)]
+    assert await census.publish(gw, "Acme", "acme.test", "terms", grades) == 1
+    [vector] = json.loads(upsert.calls[0].request.content)["vectors"]
+    assert vector["id"] == "census-acme.test-terms-arbitration"
+    assert {k: vector["metadata"][k] for k in ("service", "site", "category", "scale", "severity", "has_opt_out", "public", "domain")} == {
+        "service": "Acme", "site": "acme.test", "category": "arbitration", "scale": "clause", "severity": 2.4,
+        "has_opt_out": True, "public": True, "domain": "consumer_tos"}
+    put(conn, "Acme", 2.8)
+    assert await census.unpublish(gw, census.drop(conn, "acme.test")) == 1
+    assert json.loads(upsert.calls[1].request.content)["vectors"][0]["metadata"]["public"] is False
+    await gw.aclose()

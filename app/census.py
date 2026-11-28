@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
-from app import db, discover, judge, playbooks
+from app import benchmark, db, discover, judge, memory, playbooks
 from app.census_seed import Seed
 from app.db import DOC_ROLE_LABELS, CensusRow
 from app.gateway import Gateway
@@ -311,3 +311,35 @@ def standing_line(conn: sqlite3.Connection, domain: str) -> str | None:
     flags = [FLAG_LABELS.get(r.flag, r.flag) for r in standing(conn, domain) if r.role == "terms"]
     said = " · ".join(f"🔴 {label}" for label in flags) if flags else "🟢 none of the red flags I check for"
     return f"{said} (census, {datetime.fromisoformat(row['graded_at']):%d %b})"
+
+
+# --- Publishing to the clause memory ---------------------------------------------------------------
+
+def vector_id(domain: str, role: str, flag: str) -> str:
+    return f"census-{domain}-{role}-{flag}"
+
+
+async def _upsert(gw: Gateway, name: str, domain: str, role: str, flag: str, clause: str | None,
+                  severity: float | None, has_opt_out: bool, *, public: bool) -> bool:
+    """One located, scored clause of a benchmarked category upserted; False (and nothing sent) otherwise."""
+    category = playbooks.FLAG_CATEGORY.get(flag)
+    if category is None or clause is None or severity is None:
+        return False
+    await memory.remember(
+        gw, vector_id(domain, role, flag), name, FLAG_LABELS[flag], clause, category,
+        domain=ROLE_DOMAIN[role], severity=severity, scale=benchmark.SCALE, has_opt_out=has_opt_out,
+        site=domain, public=public,
+    )
+    return True
+
+
+async def publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int:
+    """Upsert each located, scored clause so benchmarks have a cohort. How many were upserted."""
+    return sum([await _upsert(gw, name, domain, role, g.flag, g.clause, g.severity, g.has_opt_out, public=True)
+                for g in grades])
+
+
+async def unpublish(gw: Gateway, rows: list[CensusRow]) -> int:
+    """Upsert dropped rows' clauses again as not public, so benchmarks stop counting them."""
+    return sum([await _upsert(gw, r.name, r.domain, r.role, r.flag, r.clause, r.severity, r.has_opt_out,
+                              public=False) for r in rows])
