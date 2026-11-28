@@ -6,6 +6,7 @@ import respx
 
 from app import agent, bot, db, ledger, users
 from app.telegram import Incoming
+from tests.test_inspector import seed
 
 
 class FakeTelegram:
@@ -342,6 +343,18 @@ async def tap(conn, tg, chat, data, message_id=900, cl=None, buttons=None):
 
 def answers(tg):
     return [c[2] for c in tg.called("answer")]
+
+
+async def test_a_watcher_opens_the_diff_and_a_stranger_gets_nothing(conn, tg):
+    a, b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>What changed in Acme")
+    await tap(conn, tg, a.chat_id, f"v1:ch:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>🔬 How I checked this</b>")
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:cd:{change.id}")
+    await tap(conn, tg, b.chat_id, f"v1:ch:{change.id}")
+    assert len(tg.sent) == before and [c[2] for c in tg.called("answer")][-2:] == [bot.STALE_TAP] * 2
 
 
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):

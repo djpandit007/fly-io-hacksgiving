@@ -331,6 +331,11 @@ async def test_end_to_end_smoke(conn, pages, monkeypatch):
     assert alert["text"].startswith("<b>Smokeco</b> changed <i>3. Disputes</i>")
     change_id = int(tapped(alert, "v1:oc:").split(":")[2])
     assert len(tg.to(B_CHAT)) == b_seen
+    assert [label for label, _ in alert["buttons"][0]] == ["🔍 What changed", "🔬 How I checked"]
+    await tap(A_CHAT, alert, tapped(alert, "v1:cd:"))
+    assert tg.texts(A_CHAT)[-1].startswith("<b>What changed in Smokeco · 3. Disputes</b>")
+    await tap(B_CHAT, alert, tapped(alert, "v1:cd:"), name="Bob")
+    assert tg.calls[-1] == ("answer", bot.STALE_TAP) and len(tg.to(B_CHAT)) == b_seen
 
     opt = OptOut(channel="email", target="arbitration-optout@smokeco.test", deadline_days=30,
                  required_fields=["Account username"], verbatim_instruction=INSTRUCTION)

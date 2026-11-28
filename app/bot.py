@@ -17,6 +17,7 @@ from app import (
     agent,
     ask,
     feedback,
+    inspector,
     judge,
     ledger,
     mail,
@@ -570,6 +571,14 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
                 await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
                                             "This can take a minute or two.")
             await advocate.redline_kit(conn, cl, tg, user, ref, tone)
+        case taps.Tap("cd" | "ch" as action, change_id):
+            found = inspector.watched_change(conn, user, int(change_id))
+            if found is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            show = inspector.diff_message if action == "cd" else inspector.how_checked
+            await tg.send(user.chat_id, show(conn, *found))
         case _:
             await t.answer(STALE_TAP)
 

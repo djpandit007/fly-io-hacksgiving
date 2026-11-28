@@ -184,7 +184,7 @@ async def test_tick_fans_out_one_judgment_to_each_subscriber_only(conn, members,
     assert m["jev"].call_count == judged + 3
     assert set(result.deliveries) == {a.id, b.id} and c.id not in result.deliveries
     assert all("Acme" in msgs[0].text for msgs in result.deliveries.values())
-    assert all(msgs[0].buttons[0][0][0] == "🗑 Unwatch Acme" for msgs in result.deliveries.values())
+    assert all(msgs[0].buttons[-1][0][0] == "🗑 Unwatch Acme" for msgs in result.deliveries.values())
 
 
 @respx.mock
@@ -533,7 +533,19 @@ def test_alerts_are_rated_only_when_the_writer_wrote_them(conn):
     written = agent.alert(report(1), svc)
     raw = agent.alert(report(2).model_copy(update={"written": False}), svc)
     assert written.rate.kind == "alert" and raw.rate is None
-    assert raw.buttons == written.buttons == [[agent.unwatch_button(svc)]]
+    assert written.buttons == [*agent.inspector_rows(1), [agent.unwatch_button(svc)]]
+    assert raw.buttons == [*agent.inspector_rows(2), [agent.unwatch_button(svc)]]
+
+
+def test_alert_rows_are_inspector_then_opt_out_then_unwatch(conn):
+    svc = agent.add_service(conn, "Svc", "https://svc.test/terms")
+    r = report(7)
+    r = r.model_copy(update={"verdict": r.verdict.model_copy(update={"opt_out": 0.9})})
+    assert agent.alert(r, svc).buttons == [
+        [("🔍 What changed", "v1:cd:7"), ("🔬 How I checked", "v1:ch:7")],
+        [("✉️ Review & Draft Opt-Out", "v1:oc:7")],
+        [agent.unwatch_button(svc)],
+    ]
 
 
 @respx.mock

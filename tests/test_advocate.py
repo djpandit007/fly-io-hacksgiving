@@ -273,9 +273,9 @@ def test_alert_offers_an_opt_out_only_when_the_judge_found_one(conn):
     v = Verdict(material=0.9, category="arbitration", opt_out=0.85, favours="company", severity=2.5)
     report = agent.ChangeReport(change_id=7, service="Acme", heading="Disputes", kind="modified",
                                 effective_at=datetime.now(UTC), verdict=v, summary="s", redline="r")
-    assert agent.alert(report, svc).buttons[-1] == [("✉️ Review & Draft Opt-Out", "v1:oc:7")]
+    assert agent.alert(report, svc).buttons[1] == [("✉️ Review & Draft Opt-Out", "v1:oc:7")]
     low = report.model_copy(update={"verdict": v.model_copy(update={"opt_out": 0.4})})
-    assert agent.alert(low, svc).buttons == [[agent.unwatch_button(svc)]]
+    assert agent.alert(low, svc).buttons == [*agent.inspector_rows(7), [agent.unwatch_button(svc)]]
 
 
 async def test_draft_from_a_change_previews_the_full_notice(conn, members):

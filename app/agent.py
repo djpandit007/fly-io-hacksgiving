@@ -1014,12 +1014,20 @@ def rated(kind: AnswerKind, **meta) -> Answer:
     return Answer(kind=kind, model=settings.writer_model, prompt_version=writer.PROMPT_VERSIONS[kind], **meta)
 
 
+def inspector_rows(change_id: int) -> Buttons:
+    """The inspector row of a change alert: the word diff, and how the change was read and judged."""
+    return [[("🔍 What changed", taps.build("cd", str(change_id))),
+             ("🔬 How I checked", taps.build("ch", str(change_id)))]]
+
+
 def alert(report: ChangeReport, svc: Service) -> Outgoing:
-    """A material change as delivered to one watcher: the report, an unwatch button, and 👍/👎 when the
-    writer wrote its summary (a raw redline isn't the writer's answer to rate)."""
-    buttons: Buttons = [[unwatch_button(svc)]]
+    """A material change as delivered to one watcher: the report, the inspector row, an opt-out button
+    when the judge found one, an unwatch button, and 👍/👎 when the writer wrote its summary (a raw
+    redline isn't the writer's answer to rate)."""
+    buttons: Buttons = inspector_rows(report.change_id)
     if report.verdict and advocate.wants_change_button(report.verdict.opt_out):
         buttons.append([advocate.change_button(report.change_id)])
+    buttons.append([unwatch_button(svc)])
     return Outgoing(text=report.to_html(), buttons=buttons,
                     rate=rated("alert", change_id=report.change_id) if report.written else None)
 
