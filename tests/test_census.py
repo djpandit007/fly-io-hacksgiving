@@ -1,6 +1,10 @@
+from datetime import UTC, datetime
+
 import pytest
 
 from app import agent, census, db, playbooks
+from app.census import FlagGrade
+from app.census_seed import Seed
 
 DOC = "\n".join([  # noqa: FLY002 -- one line per heading and body reads as the document does
     "## 1. Your account", "You must keep your password safe.",
@@ -115,3 +119,85 @@ def test_a_long_section_is_divided_so_its_later_lines_can_be_found():
     [found] = census.candidates(doc, "arbitration")
     assert found.startswith("## 1. Account\n") and found.endswith("binding arbitration.") and len(found) <= census.CLAUSE_CHARS
     assert census.candidates("Your plan is renewed each year.", "auto_renews") == ["Your plan is renewed each year."]
+
+
+AT = datetime(2026, 11, 29, 6, 0, tzinfo=UTC)
+
+
+def put(conn, name, arbitration=None, renews=0.1, role="terms"):
+    """Save one document: `arbitration` is None (not found) or its severity (found, located and scored)."""
+    grades = [FlagGrade(flag="auto_renews", p=renews)]
+    grades.append(FlagGrade(flag="arbitration", p=0.1) if arbitration is None else
+                  FlagGrade(flag="arbitration", p=0.9, clause=f"{name} arbitrates.", severity=arbitration))
+    seed = Seed(name, f"https://www.{name.lower()}.test/terms")
+    census.save(conn, seed, role, seed.terms, "s" * 64, grades, at=AT)
+
+
+def test_site_is_the_registrable_domain():
+    assert census.site("https://policies.google.com/terms") == "google.com"
+    assert census.site("www.bbc.co.uk") == "bbc.co.uk"
+
+
+def test_a_page_anyone_can_publish_is_not_the_services_own(conn):
+    google = Seed("Google", "https://policies.google.com/terms")
+    box = Seed("Box", "https://www.box.com/legal/termsofservice")
+    for seed in (google, box):
+        census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9)], at=AT)
+    assert census.own_site(conn, "https://policies.google.com/terms?hl=en") == "google.com"
+    assert census.own_site(conn, "https://docs.google.com/document/d/abc/edit") is None     # anyone's Google Doc
+    assert census.own_site(conn, "https://www.box.com/legal/termsofservice/") == "box.com"  # the graded page itself
+    assert census.own_site(conn, "https://app.box.com/s/abc123") is None                    # anyone's shared file
+    assert census.own_site(conn, "https://unknown.test/terms") is None                      # not in the census
+
+
+def test_saving_replaces_a_documents_rows_and_shares_add_up(conn):
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2), ("Gamma", 2.0), ("Delta", None)):
+        put(conn, name, severity)
+    put(conn, "Acme", 2.9)  # graded again: replaced, not added
+    assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 8
+    assert census.graded_sha(conn, "acme.test", "terms") == "s" * 64 and census.graded_sha(conn, "nope.test", "terms") is None
+    assert census.status(conn) == census.Status(services=4, documents=4, graded_at=AT)
+    assert [(s.flag, s.found, s.of, s.pct) for s in census.shares(conn)] == [("arbitration", 3, 4, 75), ("auto_renews", 0, 4, 0)]
+
+
+def test_ranked_lists_only_located_and_scored_clauses(conn):
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2), ("Gamma", 2.0)):
+        put(conn, name, severity)
+    seed = Seed("Vague", "https://vague.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9)], at=AT)  # found, not located
+    harshest, gentlest = census.ranked(conn, "arbitration", n=2)
+    assert [r.name for r in harshest] == ["Acme", "Gamma"] and [r.name for r in gentlest] == ["Beta", "Gamma"]
+
+
+def test_standing_line(conn):
+    put(conn, "Acme", 2.8, renews=0.9)
+    put(conn, "Mild")
+    assert census.standing_line(conn, "acme.test") == "🔴 auto-renews · 🔴 binding arbitration (census, 29 Nov)"
+    assert census.standing_line(conn, "mild.test") == "🟢 none of the red flags I check for (census, 29 Nov)"
+    assert census.standing_line(conn, "unknown.test") is None
+
+
+def test_drop_returns_what_it_removed(conn):
+    put(conn, "Acme", 2.8)
+    assert {r.flag for r in census.drop(conn, "acme.test")} == {"auto_renews", "arbitration"}
+    assert census.drop(conn, "acme.test") == [] and census.status(conn).services == 0
+
+
+def test_save_refuses_a_role_the_census_does_not_grade(conn):
+    with pytest.raises(ValueError):
+        put(conn, "Acme", 2.8, role="billing")
+    assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 0
+
+
+def test_a_privacy_policy_is_keyed_by_the_terms_domain_and_keeps_its_opt_out(conn):
+    seed = Seed("Acme", "https://www.acme.test/terms", "https://privacy.acme-cdn.test/policy")
+    grade = FlagGrade(flag="ai_model_training", p=0.9, clause="We train.", severity=2.0, has_opt_out=True)
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [grade], at=AT)
+    [row] = census.standing(conn, "acme.test")
+    assert (row.role, row.url, row.has_opt_out) == ("privacy", seed.privacy, True)
+
+
+def test_a_url_with_no_host_is_no_census_service(conn):
+    put(conn, "Acme", 2.8)
+    assert census.own_site(conn, "not a url") is None
+    assert census.own_site(conn, "") is None

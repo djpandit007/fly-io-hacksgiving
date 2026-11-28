@@ -8,11 +8,15 @@ matters. The clause is always a section of the given text, never model output.
 from __future__ import annotations
 
 import re
+import sqlite3
+from datetime import UTC, datetime
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
-from app import judge, playbooks
-from app.db import DOC_ROLE_LABELS
+from app import db, discover, judge, playbooks
+from app.census_seed import Seed
+from app.db import DOC_ROLE_LABELS, CensusRow
 from app.gateway import Gateway
 from app.watch import sections
 
@@ -46,6 +50,21 @@ FLAG_WORDS: dict[str, frozenset[str]] = {
     "indefinite_retention": frozenset({"retain", "retent", "indefinite", "store", "storing", "storage", "archiv"}),
     "cross_context_ads": frozenset({"track", "cookie", "pixel", "beacon", "advertis", "target", "cross"}),
     "no_deletion_right": frozenset({"delet", "erase", "erasure", "forgotten", "purg"}),
+}
+
+FLAG_LABELS: dict[str, str] = {
+    "auto_renews": "auto-renews",
+    "arbitration": "binding arbitration",
+    "data_sharing": "shares or sells your data",
+    "unilateral_changes": "can change the terms without asking",
+    "content_licence": "broad licence to your content",
+    "hard_to_cancel": "hard to cancel",
+    "ai_model_training": "can train AI on your data",
+    "data_broker_sale": "sells data to brokers",
+    "biometric_or_location": "collects biometrics or location",
+    "indefinite_retention": "keeps data indefinitely",
+    "cross_context_ads": "tracks you across sites",
+    "no_deletion_right": "no right to deletion",
 }
 
 
@@ -157,3 +176,134 @@ async def grade(gw: Gateway | None, name: str, role: str, text: str) -> list[Fla
     for flag, severity in zip(located, severities, strict=True):
         grades[flag].severity = severity
     return [grades[flag] for flag in battery]
+
+
+# --- Storing and reading ---------------------------------------------------------------------------
+
+def _host(url: str) -> str | None:
+    """The URL's host, lower-cased without a trailing dot, or None when it has none or is malformed."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return None
+    return (host or "").rstrip(".") or None
+
+
+def site(url_or_host: str) -> str:
+    """The registrable domain of a URL or a bare host. A leading `www.` is dropped first, as elsewhere in
+    the bot, so a host under no known public suffix (acme.test) still names the service."""
+    host = (_host(url_or_host) or "") if "://" in url_or_host else url_or_host
+    return discover.registrable_domain(host.lower().removeprefix("www."))
+
+
+def _page(url: str) -> tuple[str, str] | None:
+    """A page's host without a leading `www.` and its path without a trailing slash."""
+    host = _host(url)
+    if host is None:
+        return None
+    return host.removeprefix("www."), urlparse(url).path.rstrip("/")
+
+
+def own_site(conn: sqlite3.Connection, url: str) -> str | None:
+    """The census domain this page belongs to, or None. A page anyone can publish on a census service's
+    platform (a Google Doc, a file in a GitHub repository) is not that service's own, unless it is a page
+    the census graded itself."""
+    page = _page(url)
+    if page is None:
+        return None
+    domain = site(url)
+    urls = [r["url"] for r in conn.execute("SELECT DISTINCT url FROM census WHERE domain = ?", (domain,))]
+    if not urls:
+        return None
+    if not discover.is_user_content(url) or any(_page(u) == page for u in urls):
+        return domain
+    return None
+
+
+def save(conn: sqlite3.Connection, seed: Seed, role: str, url: str, sha: str, grades: list[FlagGrade],
+         at: datetime | None = None) -> None:
+    """Replace every row of one document, keyed by the domain of the seed's terms URL."""
+    if role not in ROLE_DOMAIN:
+        raise ValueError(f"the census grades only {sorted(ROLE_DOMAIN)}, not {role!r}")
+    domain, graded_at = site(seed.terms), (at or datetime.now(UTC)).isoformat()
+    with db.transaction(conn):
+        conn.execute("DELETE FROM census WHERE domain = ? AND role = ?", (domain, role))
+        conn.executemany(
+            "INSERT INTO census (domain, role, flag, name, url, p, clause, severity, has_opt_out, sha, graded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(domain, role, g.flag, seed.name, url, g.p, g.clause, g.severity, int(g.has_opt_out), sha, graded_at)
+             for g in grades],
+        )
+
+
+def graded_sha(conn: sqlite3.Connection, domain: str, role: str) -> str | None:
+    row = conn.execute("SELECT sha FROM census WHERE domain = ? AND role = ? LIMIT 1", (domain, role)).fetchone()
+    return row["sha"] if row else None
+
+
+def drop(conn: sqlite3.Connection, domain: str) -> list[CensusRow]:
+    """Delete a domain's rows and return them."""
+    with db.transaction(conn):
+        removed = db.rows(CensusRow, conn.execute("SELECT * FROM census WHERE domain = ?", (domain,)))
+        conn.execute("DELETE FROM census WHERE domain = ?", (domain,))
+    return removed
+
+
+class Status(BaseModel):
+    services: int
+    documents: int
+    graded_at: datetime | None
+
+
+def status(conn: sqlite3.Connection) -> Status:
+    row = conn.execute(
+        "SELECT COUNT(DISTINCT domain) AS services, COUNT(DISTINCT domain || ' ' || role) AS documents,"
+        " MAX(graded_at) AS graded_at FROM census"
+    ).fetchone()
+    newest = datetime.fromisoformat(row["graded_at"]) if row["graded_at"] else None
+    return Status(services=row["services"], documents=row["documents"], graded_at=newest)
+
+
+class Share(BaseModel):
+    flag: str
+    found: int
+    of: int
+
+    @property
+    def pct(self) -> int:
+        return round(100 * self.found / self.of)
+
+
+def shares(conn: sqlite3.Connection) -> list[Share]:
+    """How many graded documents have each flag, highest percentage first, then flag name."""
+    found = [Share(flag=r["flag"], found=r["found"], of=r["of"]) for r in conn.execute(
+        "SELECT flag, SUM(p >= ?) AS found, COUNT(*) AS of FROM census GROUP BY flag", (FOUND,))]
+    return sorted(found, key=lambda s: (-s.pct, s.flag))
+
+
+def ranked(conn: sqlite3.Connection, flag: str, n: int = 5) -> tuple[list[CensusRow], list[CensusRow]]:
+    """The n most severe and the n least severe located, scored clauses of a flag. A flag found but not
+    located (an unread page, an absence) is never ranked, so it is never called gentle."""
+    query = ("SELECT * FROM census WHERE flag = ? AND p >= ? AND clause IS NOT NULL AND severity IS NOT NULL"
+             " ORDER BY severity {}, name LIMIT ?")
+    harshest = db.rows(CensusRow, conn.execute(query.format("DESC"), (flag, FOUND, n)))
+    gentlest = db.rows(CensusRow, conn.execute(query.format("ASC"), (flag, FOUND, n)))
+    return harshest, gentlest
+
+
+def standing(conn: sqlite3.Connection, domain: str) -> list[CensusRow]:
+    """A domain's found flags: terms before privacy, each in battery order."""
+    found = db.rows(CensusRow, conn.execute("SELECT * FROM census WHERE domain = ? AND p >= ?", (domain, FOUND)))
+    order = {(role, flag): i for i, (role, flag) in enumerate(
+        (role, flag) for role, d in ROLE_DOMAIN.items() for flag in playbooks.battery(d))}
+    return sorted(found, key=lambda r: order.get((r.role, r.flag), len(order)))
+
+
+def standing_line(conn: sqlite3.Connection, domain: str) -> str | None:
+    """One line on where a service stands: its found terms flags, or none, and when it was graded."""
+    row = conn.execute("SELECT MAX(graded_at) AS graded_at FROM census WHERE domain = ?", (domain,)).fetchone()
+    if row["graded_at"] is None:
+        return None
+    flags = [FLAG_LABELS.get(r.flag, r.flag) for r in standing(conn, domain) if r.role == "terms"]
+    said = " · ".join(f"🔴 {label}" for label in flags) if flags else "🟢 none of the red flags I check for"
+    return f"{said} (census, {datetime.fromisoformat(row['graded_at']):%d %b})"
