@@ -269,7 +269,7 @@ git commit -m "Limit what each member can spend in a day and cap membership"
 **Interfaces:**
 - Consumes: `settings.showcase_service`, button data `h:demo` (Lane 0), `agent.report_for`, `agent.alert`, `notify.send_outgoing`, `advocate.OPT_OUT_THRESHOLD`.
 - Produces:
-  - `agent.showcase_change(conn) -> tuple[Service, Change] | None`: the service whose name equals `settings.showcase_service` ignoring case, and one of its material changes (`material >= settings.material_threshold`, or `partial`): the newest that offers an opt-out (`opt_out >= advocate.OPT_OUT_THRESHOLD`) when there is one, otherwise simply the newest. "Newest" is by `effective_at`, then `id`. `None` when the setting is empty, the service is unknown, or it has no material change.
+  - `agent.showcase_change(conn) -> tuple[Service, Change] | None`: the service the owner watches whose name equals `settings.showcase_service` ignoring case (the lowest id if there are two; a service only other members watch never counts, so nobody can put a look-alike in its place), and one of its material changes (`material >= settings.material_threshold`, or `partial`): the newest that offers an opt-out (`opt_out >= advocate.OPT_OUT_THRESHOLD`) when there is one, otherwise simply the newest. "Newest" is by `effective_at`, then `id`. `None` when the setting is empty, the service is unknown, or it has no material change.
   - `agent.watch_existing(conn, user: User, svc: Service) -> None`: adds the subscription if it is not there; no fetching and no judging.
   - `bot.help_buttons() -> Buttons`: today's `HELP_BUTTONS` rows, preceded by `[("🎬 See a real alert", "v1:h:demo")]` when `settings.showcase_service` is set. Every place that sends `HELP_BUTTONS` uses it.
 
@@ -277,9 +277,9 @@ The owner names a real service he already watches (for example `FP_SHOWCASE_SERV
 
 Exact copy:
 
-- Before the card: `This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. Every button below is real, and nothing is ever sent without your tap.`
+- Before the card: `This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. Every button below is real, and nothing is ever sent without your tap.` and, on a new line, `I've added <b>{name}</b> to your watchlist so you'll hear when it changes again; tap Unwatch on the card to undo that.`
 - When there is nothing to show: `There is no alert to show on this bot yet.`
-- `WELCOME` gains, after its first paragraph:
+- `WELCOME` gains, after the sentence that says what the bot does (`I read the terms you agree to…`):
 
 ```
 Three things to try:
@@ -361,7 +361,7 @@ async def test_see_a_real_alert_with_nothing_to_show(conn, tg, monkeypatch):
 Run: `uv run pytest -q tests/test_bot.py -k "showcase or real_alert"`
 Expected: FAIL (`AttributeError: module 'app.bot' has no attribute 'help_buttons'`).
 
-- [ ] **Step 3: Implement.** The `h:demo` arm answers the callback, then either sends the "nothing to show" line or calls `watch_existing`, sends the intro, and sends `agent.alert(await agent.report_for(conn, cl, change, svc, user, {}, {}), svc)` with `notify.send_outgoing`.
+- [ ] **Step 3: Implement.** The `h:demo` arm answers the callback, then either sends the "nothing to show" line, or builds the card first (`agent.alert(await agent.report_for(conn, cl, change, svc, user, vectors, benchmarks), svc)`, with two module-level dicts as the caches, so a second tap makes no provider call) and only then calls `watch_existing`, sends the intro and sends the card with `notify.send_outgoing`. If building or sending fails, the member gets `I couldn't open that alert just now. Try again in a moment.`, is not subscribed, and the tap is counted as an error.
 
 - [ ] **Step 4: Run the whole suite**
 
