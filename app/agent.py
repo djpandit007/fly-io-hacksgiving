@@ -540,8 +540,11 @@ async def _change_benchmark(
             # Compared on the clause's own severity, the scale the index holds (not the change's).
             severity = await _clause_severity(cl, change.after_text)
             if severity is not None:
+                # The service's own census clause is keyed by site the way census.site derives it.
+                host = (urlparse(svc.terms_url).hostname or "").rstrip(".").removeprefix("www.")
                 benchmarks[change.id] = await benchmark.benchmark_clause(
-                    cl.pinecone, change.after_text, verdict.category, severity, exclude_service=svc.name, vector=vector,
+                    cl.pinecone, change.after_text, verdict.category, severity, exclude_service=svc.name,
+                    exclude_site=discover.registrable_domain(host) if host else None, vector=vector,
                 )
         except Exception as exc:  # noqa: BLE001 — the alert goes out without a benchmark
             log.warning("benchmark failed for change %s: %s", change.id, type(exc).__name__)

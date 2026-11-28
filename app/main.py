@@ -79,7 +79,7 @@ async def lifespan(app: FastAPI):
     app.state.setup = asyncio.create_task(bot.setup(app.state.conn, app.state.tg)) if app.state.tg.configured else None
     app.state.sweeper = asyncio.create_task(_sweep_forever(app.state.conn))
     yield
-    for task in (app.state.setup, app.state.sweeper):
+    for task in (app.state.setup, app.state.sweeper, bot.census_task):
         if task:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

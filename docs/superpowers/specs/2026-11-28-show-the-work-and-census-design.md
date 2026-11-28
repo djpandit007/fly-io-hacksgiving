@@ -235,7 +235,10 @@ failed and never graded.
 
 1. `judge.red_flags` with the battery for its role (`consumer_tos` for terms, `privacy_and_ai` for
    privacy). A document longer than Jev's limit is graded in windows and the highest answer per flag
-   is kept, so a clause near the end is not missed.
+   is kept, so a clause near the end is not missed. The two flags that ask whether something is
+   missing (no right to deletion, no limit on retention) are the exception: a window without the
+   relevant section looks as if the right were missing, so they need every window to agree, and
+   they are never given a clause.
 2. For each flag found, code picks up to three candidate sections (the section splitter in
    `app/watch.py`) by keyword overlap with a small word list per flag. `agent.CATEGORY_WORDS` is per
    category and too coarse: all six privacy flags share "data".
@@ -254,7 +257,10 @@ SHA-256 and when it was graded. Every flag gets a row, found or not, so shares c
 is separate from `services` and `snapshots` on purpose: the census must not create fake history or
 interfere with how a watched service is named. `services.domain` holds the terms page's host, not
 its registrable domain, so a member's services are matched in Python with
-`discover.registrable_domain`, never by a plain SQL join.
+`discover.registrable_domain`, never by a plain SQL join. A page anyone can publish on a graded
+service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's
+terms: a watched page is matched only when it passes the shared-host check
+(`discover.is_user_content`) or is the graded page itself.
 
 **3.5 Running it.** Owner commands:
 

@@ -6,7 +6,7 @@ import httpx
 import pytest
 import respx
 
-from app import agent, db, playbooks, users
+from app import agent, benchmark, db, playbooks, users
 
 JEV = "https://opencode.test/inference/systemone/v1/systemone"
 CHAT = "https://opencode.test/inference/openai/v1/chat/completions"
@@ -354,4 +354,4 @@ async def test_private_document_benchmark_queries_but_never_upserts():
     assert "📊 <b>uncapped indemnity</b>: More severe than" in card.text and "across 12 public services" in card.text
     assert routes["query"].called and not routes["upsert"].called
     body = json.loads(routes["query"].calls.last.request.content)
-    assert body["filter"] == {"public": True, "category": "liability", "scale": "clause"} and body["topK"] == 50
+    assert body["filter"] == {"public": True, "category": "liability", "scale": "clause"} and body["topK"] == benchmark.TOP_K
