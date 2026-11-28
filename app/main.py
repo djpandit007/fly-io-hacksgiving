@@ -88,7 +88,7 @@ async def lifespan(app: FastAPI):
     app.state.conn.close()
 
 
-app = FastAPI(title="Fine Print", lifespan=lifespan)
+app = FastAPI(title="Fine Print", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def _same(given: str | None, expected: str) -> bool:

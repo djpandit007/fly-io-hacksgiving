@@ -12,6 +12,12 @@ def test_routes_are_guarded():
         assert client.get("/calendar.ics").status_code == 401
 
 
+def test_the_api_pages_are_closed():
+    with TestClient(app) as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == 404
+
+
 def test_calendar_is_per_member():
     from datetime import date, timedelta
 
