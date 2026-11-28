@@ -4,7 +4,7 @@ import httpx
 import pytest
 import respx
 
-from app import agent, bot, db, ledger, users
+from app import agent, bot, db, inspector, ledger, users
 from app.telegram import Incoming
 from tests.test_inspector import seed
 
@@ -357,6 +357,21 @@ async def test_a_watcher_opens_the_diff_and_a_stranger_gets_nothing(conn, tg):
     assert len(tg.sent) == before and [c[2] for c in tg.called("answer")][-2:] == [bot.STALE_TAP] * 2
 
 
+async def test_a_watcher_opens_a_past_change_and_its_list_and_a_stranger_gets_nothing(conn, tg):
+    from types import SimpleNamespace
+
+    a, b, svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert tg.to(a.chat_id)[-1].startswith("<b>Acme</b> changed") and answers(tg)[-1] == "Opening…"
+    await tap(conn, tg, a.chat_id, f"v1:cl:{svc.id}")
+    assert tg.last(a.chat_id)["text"] == inspector.change_list(conn, a, svc.id).text
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:co:{change.id}", cl=cl)
+    await tap(conn, tg, b.chat_id, f"v1:cl:{svc.id}")
+    assert len(tg.sent) == before and answers(tg)[-2:] == [bot.STALE_TAP] * 2
+
+
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):
     await tap(conn, tg, 9, "v1:u:1")
     assert answers(tg) == [bot.PRIVATE_TAP] and tg.called("answer")[0][3] is True
@@ -641,7 +656,7 @@ async def test_watch_result_has_an_unwatch_button_on_its_last_message(conn, tg, 
     await bot.handle(conn, SimpleNamespace(ai=None), tg, Incoming(chat_id=2, text="/watch https://svc.test/terms"))
     sent = tg.messages[before:]
     assert len(sent) > 1 and all(m["buttons"] is None for m in sent[:-1])
-    assert sent[-1]["buttons"] == [[("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
+    assert sent[-1]["buttons"] == [[("🔎 Open a change", f"v1:cl:{svc.id}")], [("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
 
 
 # --- Explaining flags -----------------------------------------------------------------------------

@@ -1,7 +1,8 @@
-"""The inspector: what a change alert's two buttons show — the word diff, and how the change was checked.
+"""The inspector: what a change alert's two buttons show — the word diff, and how the change was checked —
+and a watcher's way back to any past material change, opened as the full card a live alert would be.
 
-Both messages are built only from what is stored (no provider call), for a member who watches the
-change's service.
+The diff and how-checked messages are built only from what is stored (no provider call). Everything
+here is for a member who watches the change's service.
 """
 
 from __future__ import annotations
@@ -10,9 +11,11 @@ import html
 import sqlite3
 from datetime import UTC, datetime
 
-from app import agent, judge
+from app import agent, judge, taps
+from app.agent import Clients
 from app.config import settings
 from app.db import Change, Service, Snapshot, User, one
+from app.outgoing import Outgoing
 from app.telegram import MAX_LEN, esc
 from app.watch import redline_html
 
@@ -20,6 +23,8 @@ DIFF_LIMIT = 3200      # characters of redline in a diff message, at most
 NAME_CHARS = 200       # a service name or heading longer than this is cut before escaping
 DIFF_LEGEND = "<i><s>Struck through</s> was removed; <b>bold</b> was added.</i>"
 FAVOURS = {"company": "the company", "consumer": "you", "neutral": "neither side"}
+LIST_CHANGES = 10      # past changes offered as buttons, newest first
+LABEL_CHARS = 40       # a change button's label, at most
 
 
 def watched_change(conn: sqlite3.Connection, user: User, change_id: int) -> tuple[Change, Service] | None:
@@ -103,3 +108,43 @@ def how_checked(conn: sqlite3.Connection, change: Change, svc: Service) -> str:
         lines.append("• Large change: only part of it was judged.")
     lines.append(f"I alert when Jev is at least {settings.material_threshold:.0%} sure a change matters.")
     return "\n".join(lines)
+
+
+def _watched_service(conn: sqlite3.Connection, user: User, service_id: int) -> Service | None:
+    return one(Service, conn.execute(
+        """SELECT s.* FROM services s
+           JOIN subscriptions x ON x.service_id = s.id AND x.user_id = ?
+           WHERE s.id = ?""",
+        (user.id, service_id),
+    ))
+
+
+async def full_card(conn: sqlite3.Connection, cl: Clients, user: User, change_id: int) -> Outgoing | None:
+    """A past change as the card a live alert would be, with all its buttons; None for a non-watcher."""
+    found = watched_change(conn, user, change_id)
+    if found is None:
+        return None
+    change, svc = found
+    return agent.alert(await agent.report_for(conn, cl, change, svc, user, {}, {}), svc)
+
+
+def _label(change: Change) -> str:
+    label = f"{change.effective_at:%d %b} · {change.heading or 'Terms'}"
+    return label if len(label) <= LABEL_CHARS else label[: LABEL_CHARS - 1] + "…"
+
+
+def change_list(conn: sqlite3.Connection, user: User, service_id: int) -> Outgoing | None:
+    """The service's material changes of the past year, newest first, one button each; None for a non-watcher."""
+    svc = _watched_service(conn, user, service_id)
+    if svc is None:
+        return None
+    changes = agent.past_material_changes(conn, svc.id)
+    name = esc(svc.name[:NAME_CHARS])
+    if not changes:
+        return Outgoing(text=f"No material changes to {name} in the past year.")
+    n = len(changes)
+    newest = changes[::-1][:LIST_CHANGES]
+    return Outgoing(
+        text=f"<b>{name}</b>: {n} material change{'s' if n != 1 else ''} in the past year. Tap one to open it.",
+        buttons=[[(_label(c), taps.build("co", str(c.id)))] for c in newest],
+    )

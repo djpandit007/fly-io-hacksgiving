@@ -1,6 +1,8 @@
 """The inspector: what a change alert's buttons show, built only from what is stored."""
 
 import random
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,3 +136,29 @@ def test_how_checked_shows_only_answers_that_were_stored(conn):
         "• How much it matters: Major (2.6 of 3)",
         "I alert when Jev is at least 70% sure a change matters.",
     ]
+
+
+def test_change_list_shows_the_newest_ten_to_a_watcher_only(conn):
+    a, b, svc, change = seed(conn)
+    now = datetime.now(UTC)
+    conn.execute("UPDATE changes SET effective_at = ? WHERE id = ?", ((now - timedelta(days=1)).isoformat(), change.id))
+    for n in range(11):
+        conn.execute(
+            "INSERT INTO changes (service_id, from_snap, to_snap, detected_at, effective_at, heading, kind, before_text,"
+            " after_text, material) VALUES (?, ?, ?, ?, ?, ?, 'modified', 'x', 'y', 0.9)",
+            (svc.id, change.from_snap, change.to_snap, db.now(), (now - timedelta(days=30 + n)).isoformat(),
+             f"Section {n} with a very long heading indeed"))
+    out = inspector.change_list(conn, a, svc.id)
+    assert out.text == "<b>Acme</b>: 12 material changes in the past year. Tap one to open it."
+    assert len(out.buttons) == 10 and out.buttons[0][0][0] == f"{now - timedelta(days=1):%d %b} · 3. Arbitration"
+    assert all(len(row[0][0]) <= 40 and row[0][1].startswith("v1:co:") for row in out.buttons)
+    assert inspector.change_list(conn, b, svc.id) is None
+
+
+async def test_full_card_carries_the_inspector_and_opt_out_buttons(conn):
+    a, b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+    card = await inspector.full_card(conn, cl, a, change.id)
+    labels = [label for row in card.buttons for label, _ in row]
+    assert labels == ["🔍 What changed", "🔬 How I checked", "✉️ Review & Draft Opt-Out", "🗑 Unwatch Acme"]
+    assert await inspector.full_card(conn, cl, b, change.id) is None

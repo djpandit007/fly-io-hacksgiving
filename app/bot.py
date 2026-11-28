@@ -22,6 +22,7 @@ from app import (
     ledger,
     mail,
     metrics,
+    notify,
     playbooks,
     progress,
     taps,
@@ -224,6 +225,8 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
             name = _name_for(urlparse(url).hostname or arg)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
             buttons = [[agent.unwatch_button(svc)]]
+            if reports:
+                buttons.insert(0, [("🔎 Open a change", taps.build("cl", str(svc.id)))])
             watching = f"Watching <b>{esc(svc.name)}</b> — {esc(url)}\n{agent.documents_line(conn, svc)}"
             messages: list[str | Outgoing]
             if not reports:
@@ -579,6 +582,21 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             await t.answer()
             show = inspector.diff_message if action == "cd" else inspector.how_checked
             await tg.send(user.chat_id, show(conn, *found))
+        case taps.Tap("co", change_id):
+            if inspector.watched_change(conn, user, int(change_id)) is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer("Opening…")
+            card = await inspector.full_card(conn, cl, user, int(change_id))
+            if card is not None:  # None only if the member unwatched in the meantime
+                await notify.send_outgoing(conn, tg, user.chat_id, card)
+        case taps.Tap("cl", service_id):
+            listing = inspector.change_list(conn, user, int(service_id))
+            if listing is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            await notify.send_outgoing(conn, tg, user.chat_id, listing)
         case _:
             await t.answer(STALE_TAP)
 
