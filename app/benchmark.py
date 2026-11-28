@@ -33,7 +33,7 @@ class Benchmark(BaseModel):
     percentile: float              # % of the cohort whose clause is less severe than this one (0-100)
     cohort_size: int               # distinct public services compared
     opt_out_share: float           # share of the cohort whose clause offers an opt-out (0-1)
-    gentler: list[str]             # cohort services strictly less severe, gentlest first, at most MAX_NAMED
+    gentler: list[str]             # census services strictly less severe, gentlest first, at most MAX_NAMED
 
     def line(self, category: str) -> str:
         """A short plain-text peer comparison (escape before putting it in HTML)."""
@@ -95,8 +95,9 @@ def from_matches(
     if len(per_service) < MIN_COHORT:
         return None
     cohort = list(per_service.values())
-    # Named on the same clause the percentile counts (one per service), so the two never disagree.
-    gentler = sorted((c for c in cohort if c.severity < severity), key=lambda c: (c.severity, c.service))
+    # Named on the same clause the percentile counts (one per service), so the two never disagree. Only
+    # census clauses (they have a site) are named: a watched service's name is whatever a member typed.
+    gentler = sorted((c for c in cohort if c.site and c.severity < severity), key=lambda c: (c.severity, c.service))
     return Benchmark(
         percentile=percentile(severity, [c.severity for c in cohort]),
         cohort_size=len(cohort),

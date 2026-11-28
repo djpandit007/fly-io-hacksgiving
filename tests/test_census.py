@@ -5,7 +5,7 @@ import httpx
 import pytest
 import respx
 
-from app import agent, census, db, playbooks
+from app import agent, census, db, memory, playbooks
 from app.census import FlagGrade
 from app.census_seed import Seed
 from app.config import Provider
@@ -13,6 +13,7 @@ from app.gateway import Gateway
 
 EMBED = "https://pinecone.test/embed"
 UPSERT = "https://pinecone.test/indexes/fine-print/vectors/upsert"
+QUERY = "https://pinecone.test/indexes/fine-print/query"
 
 DOC = "\n".join([  # noqa: FLY002 -- one line per heading and body reads as the document does
     "## 1. Your account", "You must keep your password safe.",
@@ -243,3 +244,67 @@ async def test_publish_upserts_only_located_scored_clauses(conn):
     assert await census.unpublish(gw, census.drop(conn, "acme.test")) == 1
     assert json.loads(upsert.calls[1].request.content)["vectors"][0]["metadata"]["public"] is False
     await gw.aclose()
+
+
+def _pinecone():
+    return Gateway(Provider(name="pinecone", base_url="https://pinecone.test", key="k", auth_header="Api-Key", auth_prefix=""))
+
+
+def failing_second_upsert():
+    """Upserts that fail (not retried) for the second vector sent; returns the ids of every attempt."""
+    ids: list[str] = []
+
+    def answer(request):
+        ids.append(json.loads(request.content)["vectors"][0]["id"])
+        return httpx.Response(400 if len(ids) == 2 else 200, json={})
+
+    respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]}))
+    respx.post(UPSERT).mock(side_effect=answer)
+    return ids
+
+
+THREE = [FlagGrade(flag=f, p=0.9, clause=f"{f} clause.", severity=2.0) for f in ("auto_renews", "arbitration", "data_sharing")]
+
+
+@respx.mock
+async def test_publish_keeps_going_past_a_failed_clause():
+    ids = failing_second_upsert()
+    gw = _pinecone()
+    assert await census.publish(gw, "Acme", "acme.test", "terms", THREE) == 2
+    await gw.aclose()
+    assert ids == [census.vector_id("acme.test", "terms", g.flag) for g in THREE]  # the third was attempted
+
+
+@respx.mock
+async def test_unpublish_keeps_going_past_a_failed_clause(conn):
+    seed = Seed("Acme", "https://www.acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, THREE, at=AT)
+    ids = failing_second_upsert()
+    gw = _pinecone()
+    assert await census.unpublish(gw, census.drop(conn, "acme.test")) == 2
+    await gw.aclose()
+    assert len(ids) == 3
+
+
+@respx.mock
+async def test_a_flag_without_a_label_is_published_under_its_name(monkeypatch):
+    failing_second_upsert()
+    monkeypatch.setitem(census.playbooks.FLAG_CATEGORY, "made_up_flag", "fees")
+    gw = _pinecone()
+    grade = FlagGrade(flag="made_up_flag", p=0.9, clause="A fee.", severity=1.0)
+    assert await census.publish(gw, "Acme", "acme.test", "terms", [grade]) == 1
+    await gw.aclose()
+
+
+@respx.mock
+async def test_a_census_clause_is_never_a_precedent_the_member_accepted():
+    respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]}))
+    respx.post(QUERY).mock(return_value=httpx.Response(200, json={"matches": [
+        {"id": "census-spotify.com-terms-arbitration", "score": 0.95, "metadata": {
+            "service": "Spotify", "site": "spotify.com", "heading": "binding arbitration", "text": "Census text."}},
+        {"id": "chg-7", "score": 0.9, "metadata": {"service": "Spotify", "heading": "Disputes", "text": "Watched text."}},
+    ]}))
+    gw = _pinecone()
+    found = await memory.similar(gw, "Disputes go to arbitration.", exclude_service="Acme", services=["Acme", "Spotify"])
+    await gw.aclose()
+    assert [p.text for p in found] == ["Watched text."]

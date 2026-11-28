@@ -152,5 +152,6 @@ async def similar(
     found = [
         Precedent(service=m.metadata.service, heading=m.metadata.heading, text=m.metadata.text, score=m.score)
         for m in QueryResponse.model_validate(data).matches
+        if not m.metadata.site  # a census clause (it has a site) is not wording the member accepted
     ]
     return [p for p in found if p.service != exclude_service and p.score >= min_score][:top_k]

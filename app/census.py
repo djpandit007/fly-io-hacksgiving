@@ -7,6 +7,7 @@ matters. The clause is always a section of the given text, never model output.
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 from datetime import UTC, datetime
@@ -19,6 +20,8 @@ from app.census_seed import Seed
 from app.db import DOC_ROLE_LABELS, CensusRow
 from app.gateway import Gateway
 from app.watch import sections
+
+log = logging.getLogger(__name__)
 
 FOUND = 0.7  # the bar verdict cards use to call a red flag found
 ROLE_DOMAIN = {"terms": "consumer_tos", "privacy": "privacy_and_ai"}
@@ -321,25 +324,32 @@ def vector_id(domain: str, role: str, flag: str) -> str:
 
 async def _upsert(gw: Gateway, name: str, domain: str, role: str, flag: str, clause: str | None,
                   severity: float | None, has_opt_out: bool, *, public: bool) -> bool:
-    """One located, scored clause of a benchmarked category upserted; False (and nothing sent) otherwise."""
+    """One located, scored clause of a benchmarked category upserted. False when there was nothing to
+    send, or when its embed or upsert failed (logged by exception type only)."""
     category = playbooks.FLAG_CATEGORY.get(flag)
     if category is None or clause is None or severity is None:
         return False
-    await memory.remember(
-        gw, vector_id(domain, role, flag), name, FLAG_LABELS[flag], clause, category,
-        domain=ROLE_DOMAIN[role], severity=severity, scale=benchmark.SCALE, has_opt_out=has_opt_out,
-        site=domain, public=public,
-    )
+    try:
+        await memory.remember(
+            gw, vector_id(domain, role, flag), name, FLAG_LABELS.get(flag, flag), clause, category,
+            domain=ROLE_DOMAIN[role], severity=severity, scale=benchmark.SCALE, has_opt_out=has_opt_out,
+            site=domain, public=public,
+        )
+    except Exception as exc:  # noqa: BLE001 — skipped and not counted; the rest are still tried
+        log.warning("census upsert of a %s clause failed: %s", flag, type(exc).__name__)
+        return False
     return True
 
 
 async def publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int:
-    """Upsert each located, scored clause so benchmarks have a cohort. How many were upserted."""
+    """Upsert each located, scored clause so benchmarks have a cohort. Every clause is tried; returns how
+    many were upserted."""
     return sum([await _upsert(gw, name, domain, role, g.flag, g.clause, g.severity, g.has_opt_out, public=True)
                 for g in grades])
 
 
 async def unpublish(gw: Gateway, rows: list[CensusRow]) -> int:
-    """Upsert dropped rows' clauses again as not public, so benchmarks stop counting them."""
+    """Upsert dropped rows' clauses again as not public, so benchmarks stop counting them. Every clause is
+    tried; returns how many were withdrawn."""
     return sum([await _upsert(gw, r.name, r.domain, r.role, r.flag, r.clause, r.severity, r.has_opt_out,
                               public=False) for r in rows])
