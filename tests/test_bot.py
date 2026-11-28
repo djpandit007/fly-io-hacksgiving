@@ -1,10 +1,13 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
+from datetime import UTC, datetime
+
 import httpx
 import pytest
 import respx
 
-from app import agent, bot, db, ledger, users
+from app import agent, bot, card, db, ledger, users
+from app.outgoing import Outgoing
 from app.telegram import Incoming
 
 
@@ -17,12 +20,14 @@ class FakeTelegram:
         self.calls: list[tuple] = []     # (method, *args) for everything that isn't sendMessage
         self.documents: list[dict] = []  # every sent document: chat, filename, content, caption, mime
         self.photos: list[dict] = []     # every sent photo: chat, filename, content, caption
+        self.order: list[tuple[str, int]] = []  # ("message" | "document" | "photo", chat) in the order sent
         self.configured = True
         self._next_id = 100
 
     async def send(self, chat, text, *, buttons=None, reply_to=None, markup=None):
         self._next_id += 1
         self.sent.append((chat, text))
+        self.order.append(("message", chat))
         self.messages.append({"chat": chat, "text": text, "buttons": buttons, "reply_to": reply_to,
                               "markup": markup, "id": self._next_id})
         return [self._next_id]
@@ -31,11 +36,13 @@ class FakeTelegram:
         self._next_id += 1
         self.documents.append({"chat": chat, "filename": filename, "content": content, "caption": caption,
                                "mime": mime})
+        self.order.append(("document", chat))
         return self._next_id
 
     async def send_photo(self, chat, filename, content, *, caption=""):
         self._next_id += 1
         self.photos.append({"chat": chat, "filename": filename, "content": content, "caption": caption})
+        self.order.append(("photo", chat))
         return self._next_id
 
     async def answer_callback(self, callback_id, text="", alert=False):
@@ -764,8 +771,62 @@ async def test_wrapped_is_rated(conn, tg, monkeypatch):
 
     monkeypatch.setattr(agent, "wrapped", fake_wrapped)
     await say(conn, tg, 2, "/start join-code")
+    watch(conn, users.by_chat(conn, 2))  # an empty watchlist has no year to wrap up
     await say(conn, tg, 2, "/wrapped", message_id=80)
     assert [label for label, _ in tg.last(2)["buttons"][-1]] == ["👍", "👎"]
+
+
+async def dissent(conn_, cl_, user):
+    return Outgoing(text="<b>Agreed Wrapped</b>\nI dissent.")
+
+
+async def watch_with_text(conn, user):
+    """Watch a service whose terms are stored, so the year has words to count."""
+    svc = watch(conn, user)
+    await agent.record_version(conn, None, svc, "word " * 500, datetime.now(UTC), "live")
+    return svc
+
+
+async def test_wrapped_sends_the_card_then_the_text(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    await watch_with_text(conn, users.owner(conn))
+    monkeypatch.setattr(agent, "wrapped", dissent)
+    tg.order.clear()
+    await say(conn, tg, 1, "/wrapped")
+    [photo] = tg.photos
+    year = datetime.now(UTC).year
+    assert photo["content"][:4] == b"\x89PNG" and photo["filename"] == f"agreed-wrapped-{year}.png"
+    assert photo["caption"] == f"<b>Agreed Wrapped {year}</b>" and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+    # The dissent is the last thing sent, and the card went out before it.
+    assert tg.messages[-1]["text"] == "<b>Agreed Wrapped</b>\nI dissent." and tg.order[-1] == ("message", 1)
+    assert tg.order.index(("photo", 1)) < len(tg.order) - 1
+
+
+async def test_wrapped_sends_no_card_of_zeros(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    watch(conn, users.owner(conn))  # watched, but no text of its terms was ever stored
+    monkeypatch.setattr(agent, "wrapped", dissent)
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+
+
+async def test_wrapped_falls_back_to_the_text_when_the_card_fails(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    await watch_with_text(conn, users.owner(conn))
+    monkeypatch.setattr(agent, "wrapped", dissent)
+
+    def broken(stats, style=card.DEFAULT_STYLE):
+        raise OSError("cannot open font")
+
+    monkeypatch.setattr(card, "render", broken)
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+
+
+async def test_wrapped_with_an_empty_watchlist_says_so(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "You're not watching anything yet, so there is no year to wrap up. Try /watch spotify."
 
 
 # --- Asking about terms ---------------------------------------------------------------------------

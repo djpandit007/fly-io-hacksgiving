@@ -194,3 +194,14 @@ async def test_send_document_failure_raises_without_the_token():
         await tg.send_document(42, "x.pdf", b"%PDF")
     await tg.aclose()
     assert "botT" not in str(info.value)
+
+
+@respx.mock
+async def test_send_photo_uploads_multipart_with_an_html_caption():
+    route = respx.post(f"{API}/botT/sendPhoto").mock(return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 7}}))
+    tg = Telegram("T")
+    assert await tg.send_photo(42, "card.png", b"\x89PNG-bytes", caption="<b>Agreed Wrapped 2026</b>") == 7
+    body = route.calls[0].request.content
+    assert b'name="photo"; filename="card.png"' in body and b"\x89PNG-bytes" in body
+    assert b"<b>Agreed Wrapped 2026</b>" in body and b"HTML" in body
+    await tg.aclose()
