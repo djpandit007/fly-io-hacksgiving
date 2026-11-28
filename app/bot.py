@@ -29,6 +29,7 @@ from app import (
     users,
 )
 from app.agent import Clients
+from app.benchmark import Benchmark
 from app.config import settings
 from app.db import User
 from app.discover import display_name, find_terms_url
@@ -108,9 +109,9 @@ OWNER_HELP = """
 
 WELCOME = """Welcome to <b>Fine Print</b>, {name}! 👋
 
-{tries}
-
 I read the terms you agree to and tell you when something that matters changes.
+
+{tries}
 {forward}
 Documents, links and questions you send are read by AI providers on the operator's accounts; I keep
 only the deadlines I extract and your watchlist. I give information, not legal advice."""
@@ -121,8 +122,14 @@ TRIES = """{count} things to try:
 TRY_SHOWCASE = "• Tap <b>See a real alert</b> to see a change a real company made, and what I can do about it.\n"
 SHOWCASE_INTRO = (
     "This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. "
-    "Every button below is real, and nothing is ever sent without your tap."
+    "Every button below is real, and nothing is ever sent without your tap.\n"
+    "I've added <b>{name}</b> to your watchlist so you'll hear when it changes again; "
+    "tap Unwatch on the card to undo that."
 )
+# The showcase card's peer benchmark is paid for once per change, not once per tap: report_for's
+# per-change caches (embedding vector and benchmark, keyed by change id), shared by every tap.
+SHOWCASE_VECTORS: dict[int, list[float]] = {}
+SHOWCASE_BENCHMARKS: dict[int, Benchmark | None] = {}
 NO_SHOWCASE = "There is no alert to show on this bot yet."
 # Fixed copy: the tap is already answered, and the exception's text is never shown.
 SHOWCASE_FAILED = "I couldn't open that alert just now. Try again in a moment."
@@ -526,7 +533,7 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
         if tap is None:
             await t.answer(STALE_TAP)
             return
-        await _dispatch(conn, cl, tg, t, user, tap)
+        outcome = await _dispatch(conn, cl, tg, t, user, tap) or "ok"
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         log.error("handling tap failed: %s", redact(f"{type(exc).__name__}: {exc}"))
@@ -541,7 +548,10 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
                 metrics.count(conn, "tap", name, outcome)
 
 
-async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap, user: User, tap: taps.Tap) -> None:
+async def _dispatch(
+    conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap, user: User, tap: taps.Tap
+) -> str | None:
+    """Do what a tap asks. Returns the tap's metric outcome when it is not simply "ok"."""
     match tap:
         case taps.Tap("h", "list"):
             await t.answer()
@@ -557,7 +567,7 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             await _ask_which_service(tg, user.chat_id)
         case taps.Tap("h", "demo"):
             await t.answer()
-            await _showcase(conn, cl, tg, user)
+            return await _showcase(conn, cl, tg, user)
         case taps.Tap("w", name):
             await t.answer("On it…")
             await t.drop_buttons()  # one tap, one /watch
@@ -632,24 +642,29 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             await t.answer(STALE_TAP)
 
 
-async def _showcase(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User) -> None:
-    """The "See a real alert" tap: watch the owner's showcase service and get one of its stored changes,
-    rendered by the same code as a live alert. No page is fetched and the change is not re-judged.
+async def _showcase(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User) -> str:
+    """The "See a real alert" tap: one of the owner's showcase service's stored changes, rendered by the
+    same code as a live alert, and that service on the member's watchlist. No page is fetched and the
+    change is not re-judged. Returns the tap's metric outcome.
 
-    The tap is already answered, so a failure here is said in the chat with fixed copy."""
+    The card is built before anything happens, so a failure leaves the member's watchlist alone. The tap
+    is already answered, so a failure is said in the chat with fixed copy."""
     try:
         found = agent.showcase_change(conn)
         if found is None:
             await tg.send(user.chat_id, NO_SHOWCASE)
-            return
+            return "ok"
         svc, change = found
+        report = await agent.report_for(conn, cl, change, svc, user, SHOWCASE_VECTORS, SHOWCASE_BENCHMARKS)
+        card = agent.alert(report, svc)
         agent.watch_existing(conn, user, svc)
         await tg.send(user.chat_id, SHOWCASE_INTRO.format(name=esc(svc.name), effective_at=change.effective_at))
-        report = await agent.report_for(conn, cl, change, svc, user, {}, {})
-        await notify.send_outgoing(conn, tg, user.chat_id, agent.alert(report, svc))
+        await notify.send_outgoing(conn, tg, user.chat_id, card)
     except Exception as exc:  # noqa: BLE001
         log.error("showing the showcase alert failed: %s", type(exc).__name__)
         await tg.send(user.chat_id, SHOWCASE_FAILED)
+        return "error"
+    return "ok"
 
 
 async def _send_reply(tg: Telegram, chat: int, reply: advocate.Reply) -> None:

@@ -967,14 +967,17 @@ def showcase_change(conn: sqlite3.Connection) -> tuple[Service, Change] | None:
     """The owner's showcase service (named in `showcase_service`, ignoring case) and one of its stored
     material changes: the newest that offers an opt-out, else the newest. None when there is nothing to show.
 
-    Several services with that name: the one with the most watchers, then the lowest id."""
+    Only a service the owner watches counts (lowest id if two share the name). A service's name comes
+    from its domain, so a look-alike that only members watch must never be shown as the real company."""
     wanted = settings.showcase_service.strip().casefold()
     if not wanted:
         return None
     named = [
         s for s in rows(Service, conn.execute(
             """SELECT s.* FROM services s
-               ORDER BY (SELECT COUNT(*) FROM subscriptions x WHERE x.service_id = s.id) DESC, s.id"""
+               JOIN subscriptions x ON x.service_id = s.id
+               JOIN users u ON u.id = x.user_id AND u.role = 'owner'
+               ORDER BY s.id"""
         ))
         if s.name.casefold() == wanted
     ]

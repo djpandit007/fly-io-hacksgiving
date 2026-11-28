@@ -83,6 +83,16 @@ def tg():
     return FakeTelegram()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_showcase_caches():
+    """The showcase's per-change caches live for the process; change ids repeat across test databases."""
+    bot.SHOWCASE_VECTORS.clear()
+    bot.SHOWCASE_BENCHMARKS.clear()
+    yield
+    bot.SHOWCASE_VECTORS.clear()
+    bot.SHOWCASE_BENCHMARKS.clear()
+
+
 async def say(conn, tg, chat, text, name="Someone", **fields):
     await bot.handle(conn, None, tg, Incoming(chat_id=chat, name=name, text=text, **fields))
 
@@ -460,7 +470,8 @@ async def test_help_buttons_do_what_the_commands_do(conn, tg):
     assert all(w in tg.to(2)[-1] for w in ("link", "PDF", "screenshot", "photo", "before you agree", "redline kit"))
 
 
-async def test_help_publishes_jurisdiction_and_redline(conn, tg):
+async def test_help_publishes_jurisdiction_and_redline(conn, tg, monkeypatch):
+    showcase(monkeypatch, "")
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "/help")
     assert "/jurisdiction" in tg.to(2)[-1] and "/redline" in tg.to(2)[-1] and "/members" not in tg.to(2)[-1]
@@ -1161,11 +1172,11 @@ def showcase(monkeypatch, name="Spotify"):
     monkeypatch.setattr(agent, "settings", custom)
 
 
-def real_company(conn, opt_outs=(0.9, 0.1)):
+def real_company(conn, opt_outs=(0.9, 0.1), name="Spotify", url="https://www.spotify.com/legal/end-user-agreement/"):
     """Spotify with two material changes: 'Dispute resolution' in March, then 'Pricing' in June."""
-    svc = agent.add_service(conn, "Spotify", "https://www.spotify.com/legal/end-user-agreement/")
+    svc = agent.add_service(conn, name, url)
     conn.execute("INSERT INTO snapshots (service_id, taken_at, origin, sha, text) VALUES (?, ?, 'ota', 'a', 't')", (svc.id, db.now()))
-    snap = conn.execute("SELECT id FROM snapshots").fetchone()["id"]
+    snap = conn.execute("SELECT id FROM snapshots WHERE service_id = ?", (svc.id,)).fetchone()["id"]
     for heading, opt_out, at in (("Dispute resolution", opt_outs[0], "2026-03-03T00:00:00+00:00"),
                                  ("Pricing", opt_outs[1], "2026-06-01T00:00:00+00:00")):
         conn.execute(
@@ -1180,6 +1191,7 @@ def demo_tap():
 
 
 async def test_the_showcase_button_appears_only_when_a_service_is_named(conn, tg, monkeypatch):
+    showcase(monkeypatch, "")
     assert bot.help_buttons()[0][0][0] != "🎬 See a real alert"
     showcase(monkeypatch)
     assert bot.help_buttons()[0] == [("🎬 See a real alert", "v1:h:demo")]
@@ -1238,16 +1250,99 @@ async def test_see_a_real_alert_watches_the_service_once_and_matches_its_name_ig
     assert not quota.exhausted(conn, member, "new_service", 1)   # costs none of today's new services
 
 
-async def test_see_a_real_alert_picks_the_most_watched_service_of_that_name(conn, tg, monkeypatch):
+def member_tap(chat=2):
+    return Incoming(chat_id=chat, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5)
+
+
+async def test_see_a_real_alert_never_shows_a_look_alike_the_owner_does_not_watch(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    for chat in (2, 3):
+        await say(conn, tg, chat, "/start join-code")
+    fake = real_company(conn, name="Spotify", url="https://spotify.pages.dev/terms")   # first, so it keeps the name
+    for chat in (2, 3):
+        watch(conn, users.by_chat(conn, chat), url=fake.terms_url)
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[-1] == "There is no alert to show on this bot yet."   # the owner watches no Spotify
+    real = real_company(conn, name="Spotify", url="https://www.spotify.com/legal/end-user-agreement/")
+    conn.execute("UPDATE services SET name = 'SPOTIFY' WHERE id = ?", (real.id,))   # same name, ignoring case
+    watch(conn, users.owner(conn), url=real.terms_url)
+    found = agent.showcase_change(conn)
+    assert found is not None and found[0].id == real.id
+    await bot.handle(conn, CL, tg, member_tap(3))
+    assert "<b>SPOTIFY</b>" in tg.to(3)[-2]
+
+
+async def test_the_intro_says_the_service_was_added_to_the_watchlist(conn, tg, monkeypatch):
+    showcase(monkeypatch, "Tom & Jerry")
+    real_company(conn, name="Tom & Jerry", url="https://tomandjerry.test/terms")   # adopted by the owner
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[-2] == (
+        "This is a real change <b>Tom &amp; Jerry</b> made to its terms on 03 Mar 2026. Every button below is real, "
+        "and nothing is ever sent without your tap.\n"
+        "I've added <b>Tom &amp; Jerry</b> to your watchlist so you'll hear when it changes again; "
+        "tap Unwatch on the card to undo that."
+    )
+
+
+async def test_a_second_tap_for_the_same_change_calls_no_provider(conn, tg, monkeypatch):
+    from app import benchmark, judge, memory
+
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    calls = []
+
+    async def embed(gw, text, kind, **kwargs):
+        calls.append("embed")
+        return [0.1]
+
+    async def severity(gw, texts):
+        calls.append("severity")
+        return [2.0]
+
+    async def compare(*args, **kwargs):
+        calls.append("benchmark")   # too few peers: no benchmark line
+
+    monkeypatch.setattr(memory, "embed", embed)
+    monkeypatch.setattr(judge, "clause_severity", severity)
+    monkeypatch.setattr(benchmark, "benchmark_clause", compare)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"]
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"] and "<i>Dispute resolution</i>" in tg.to(1)[-1]
+
+
+async def test_a_card_that_cannot_be_built_subscribes_nobody_and_counts_an_error(conn, tg, monkeypatch):
+    from tests.test_metrics import counts
+
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    sent = len(tg.to(2))
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(agent, "report_for", broken)
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[sent:] == ["I couldn't open that alert just now. Try again in a moment."]
+    assert agent.services_for(conn, member.id) == []
+    assert counts(conn, "tap") == {("help", "error"): 1}
+
+
+async def test_the_welcome_says_what_the_bot_does_before_the_things_to_try(conn, tg, monkeypatch):
     showcase(monkeypatch)
     await say(conn, tg, 1, "/start owner-code")
     await say(conn, tg, 2, "/start join-code")
-    quiet = agent.add_service(conn, "Spotify", "https://quiet.test/terms")    # same name, first id, no watchers
-    conn.execute("UPDATE services SET name = 'spotify' WHERE id = ?", (quiet.id,))
-    svc = real_company(conn)
-    watch(conn, users.by_chat(conn, 2), url=svc.terms_url)
-    found = agent.showcase_change(conn)
-    assert found is not None and found[0].id == svc.id
+    welcome = tg.to(2)[0]
+    assert welcome.index("Fine Print</b>, Someone!") < welcome.index("I read the terms you agree to") \
+        < welcome.index("Three things to try:") < welcome.index("Documents, links and questions")
 
 
 async def test_a_showcase_that_fails_after_the_tap_is_answered_says_so_plainly(conn, tg, monkeypatch, caplog):
