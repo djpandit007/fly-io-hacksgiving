@@ -1,4 +1,5 @@
 import io
+import time
 
 import pytest
 from PIL import Image
@@ -71,3 +72,39 @@ def test_no_wrapped_row_ends_with_a_dot_or_splits_a_category(room):
     assert len(rows) > 1 and not any(r.rstrip().endswith("·") for r in rows)
     assert not any(r.endswith("data") for r in rows) and not any(r.startswith("sharing") for r in rows)
     assert [w for r in rows for w in r.split() if w != "·"] == [w for w in text.split() if w != "·"]
+
+
+@pytest.mark.parametrize("style", card.STYLES)
+def test_a_very_long_harshest_change_is_drawn_quickly(style):
+    long = SAMPLE.model_copy(update={"harshest": "Dispute resolution and arbitration " * 300})  # ~10,000 chars
+    assert len(long.harshest) >= 10_000
+    start = time.perf_counter()
+    png = card.render(long, style)
+    assert time.perf_counter() - start < 5  # it took minutes when the cut measured every shorter prefix
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and Image.open(io.BytesIO(png)).size == (1080, 1350)
+
+
+def test_cut_measures_a_bounded_number_of_times(monkeypatch):
+    f = card.font(card.SANS, 28)
+    measured = []
+    real = card.width
+    monkeypatch.setattr(card, "width", lambda text, f_, tracking=0: measured.append(len(text)) or real(text, f_, tracking))
+    out = card.cut("word " * 2_000, f, 700)  # 10,000 characters
+    assert out.endswith(card.ELLIPSIS) and real(out, f) <= 700
+    assert len(measured) <= 40 and max(measured) < 10_000  # a few dozen measurements, none of all of it
+
+
+@pytest.mark.parametrize("text", ["Short", "Spotify · Dispute resolution", "x" * 50, "A" * 300, "Arbitration " * 900])
+@pytest.mark.parametrize("room", [120, 360, 710])
+def test_cut_fits_the_room_and_marks_what_it_cut(text, room):
+    f = card.font(card.SANS, 28)
+    out = card.cut(text, f, room)
+    if card.width(text, f) <= room:
+        assert out == text
+    else:
+        assert out.endswith(card.ELLIPSIS) and card.width(out, f) <= room
+        assert text.startswith(out.removesuffix(card.ELLIPSIS))
+        kept = len(out) - 1
+        rest = text[kept:]
+        more = kept + len(rest) - len(rest.lstrip()) + 1  # through the next character that is not a space
+        assert card.width(text[:more].rstrip() + card.ELLIPSIS, f) > room  # it kept as much as fits

@@ -105,13 +105,27 @@ def width(text: str, f: ImageFont.FreeTypeFont, tracking: float = 0) -> float:
     return f.getlength(text) + tracking * max(len(text) - 1, 0)
 
 
+# More characters than any line of the card could hold: it is 1,080 px wide and even a space is 3 px
+# at 12 px, the smallest size any look uses. Text this long is cut before it is measured.
+LONGEST = 1_000
+
+
 def cut(text: str, f: ImageFont.FreeTypeFont, room: float) -> str:
-    """The text, cut with an ellipsis so it fits in `room` pixels."""
-    if width(text, f) <= room:
+    """The text, cut with an ellipsis so it fits in `room` pixels.
+
+    It keeps the longest prefix that fits with the ellipsis, found by halving, so it measures at
+    most a dozen or so times whatever the length of `text`."""
+    if len(text) <= LONGEST and width(text, f) <= room:
         return text
-    while text and width(text.rstrip() + ELLIPSIS, f) > room:
-        text = text[:-1]
-    return text.rstrip() + ELLIPSIS
+    text = text[:LONGEST]
+    lo, hi = 0, len(text)  # the longest prefix that fits has a length in lo..hi; an empty one always does
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if width(text[:mid].rstrip() + ELLIPSIS, f) <= room:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ELLIPSIS
 
 
 _NUMBER = re.compile(r"[<\d][\d,.%]*")

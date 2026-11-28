@@ -593,7 +593,8 @@ async def _wrapped(
 ) -> None:
     """The year in review: the Agreed Wrapped card, then the written dissent.
 
-    A card that cannot be drawn or sent is logged by type and skipped; the text still goes out."""
+    A card that cannot be drawn or sent is logged by type and skipped; the text still goes out. So is
+    a card of zeros, when none of the member's services has any stored text."""
     if not agent.services_for(conn, user.id):
         await tg.send(chat, NOTHING_TO_WRAP)
         return
@@ -602,7 +603,8 @@ async def _wrapped(
         w.stage("Looking back over your year…")
         try:
             numbers = wrapped.stats(conn, user)
-            year, picture = numbers.year, await asyncio.to_thread(card.render, numbers)
+            if numbers.words:
+                year, picture = numbers.year, await asyncio.to_thread(card.render, numbers)
         except Exception as exc:  # noqa: BLE001
             log.warning("drawing the Wrapped card failed: %s", type(exc).__name__)
         text = await agent.wrapped(conn, cl, user)
