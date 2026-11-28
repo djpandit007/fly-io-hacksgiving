@@ -19,7 +19,7 @@ MAX_LEN = 4000
 # Inline keyboard: rows of (label, callback data). Callback data is at most 64 bytes (Telegram's limit).
 Buttons = list[list[tuple[str, str]]]
 CALLBACK_DATA_MAX = 64
-CAPTION_MAX = 1024  # sendDocument captions
+CAPTION_MAX = 1024  # sendDocument and sendPhoto captions
 
 
 def keyboard(buttons: Buttons | None) -> dict:
@@ -170,6 +170,29 @@ class Telegram:
         if not result.ok:
             self._count("error", started)
             raise TelegramError(f"Telegram sendDocument failed: {result.description}")
+        self._count("ok", started)
+        sent = result.result
+        return sent.get("message_id") if isinstance(sent, dict) and isinstance(sent.get("message_id"), int) else None
+
+    async def send_photo(self, chat_id: int | str, filename: str, content: bytes, *, caption: str = "") -> int | None:
+        """Send a picture to the chat (`sendPhoto`, multipart) and return the sent message id.
+
+        The bytes go straight from memory to Telegram; nothing is written to disk."""
+        started = time.monotonic()
+        data: dict[str, str] = {"chat_id": str(chat_id)}
+        if caption:
+            data |= {"caption": caption[:CAPTION_MAX], "parse_mode": "HTML"}
+        try:
+            resp = await self.client.post(
+                f"{API}/bot{self.token}/sendPhoto", data=data, files={"photo": (filename, content, "image/png")}, timeout=60
+            )
+            result = _Result.model_validate(resp.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            self._count("error", started)
+            raise TelegramError(f"Telegram sendPhoto failed: {type(exc).__name__}") from None
+        if not result.ok:
+            self._count("error", started)
+            raise TelegramError(f"Telegram sendPhoto failed: {result.description}")
         self._count("ok", started)
         sent = result.result
         return sent.get("message_id") if isinstance(sent, dict) and isinstance(sent.get("message_id"), int) else None
