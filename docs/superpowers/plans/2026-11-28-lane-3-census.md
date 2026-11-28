@@ -17,7 +17,7 @@
 - Every Jev call goes through the existing OpenCode gateway (`cl.ai`), exactly as the rest of the app does. The census never calls a chat model, and no task adds a provider or a connector.
 - The census never writes to `services`, `snapshots` or `changes`, and never uses the Scout.
 - `app/agent.py` must not import `app/census.py` (the census imports the agent).
-- `services.domain` holds a host, not a registrable domain. Match a service to the census with `census.site(svc.terms_url)`, never with a SQL join on `domain`.
+- `services.domain` holds a host, not a registrable domain. Match a watched service to the census with `census.own_site(conn, svc.terms_url)` (Task 3), never with a SQL join on `domain`, and never by the registrable domain alone: a page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms and is never shown its grades.
 - A census row's `domain` is the registrable domain of the seed's **terms** URL, for both of its documents.
 - Nothing is published to Pinecone for a document that failed its sanity check.
 
@@ -216,10 +216,11 @@ git commit -m "Grade a document's standing clauses with Jev alone"
 - Test: `tests/test_census.py`
 
 **Interfaces:**
-- Consumes: `db.CensusRow`, `census_seed.Seed`, `discover.registrable_domain`.
+- Consumes: `db.CensusRow`, `census_seed.Seed`, `discover.registrable_domain`, `discover.is_user_content`.
 - Produces:
   - `census.FLAG_LABELS: dict[str, str]`, exactly: `auto_renews: "auto-renews"`, `arbitration: "binding arbitration"`, `data_sharing: "shares or sells your data"`, `unilateral_changes: "can change the terms without asking"`, `content_licence: "broad licence to your content"`, `hard_to_cancel: "hard to cancel"`, `ai_model_training: "can train AI on your data"`, `data_broker_sale: "sells data to brokers"`, `biometric_or_location: "collects biometrics or location"`, `indefinite_retention: "keeps data indefinitely"`, `cross_context_ads: "tracks you across sites"`, `no_deletion_right: "no right to deletion"`.
   - `census.site(url_or_host: str) -> str`: the registrable domain of a URL or a bare host.
+  - `census.own_site(conn, url: str) -> str | None`: the census domain a watched page belongs to, or `None`. It is `site(url)` when the census has rows for that domain and the page is the service's own: either `discover.is_user_content(url)` is false, or the page is a graded page itself (the same host ignoring a leading `www.`, and the same path ignoring a trailing slash, as a `url` stored for that domain). A page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms, and is never shown its grades.
   - `census.save(conn, seed: Seed, role: str, url: str, sha: str, grades: list[FlagGrade], at: datetime | None = None) -> None`: in one transaction, replaces every row for `(site(seed.terms), role)`.
   - `census.graded_sha(conn, domain: str, role: str) -> str | None`.
   - `census.drop(conn, domain: str) -> list[CensusRow]`: deletes that domain's rows and returns them.
@@ -247,6 +248,18 @@ def put(conn, name, arbitration=None, renews=0.1, role="terms"):
 def test_site_is_the_registrable_domain():
     assert census.site("https://policies.google.com/terms") == "google.com"
     assert census.site("www.bbc.co.uk") == "bbc.co.uk"
+
+
+def test_a_page_anyone_can_publish_is_not_the_services_own(conn):
+    google = Seed("Google", "https://policies.google.com/terms")
+    box = Seed("Box", "https://www.box.com/legal/termsofservice")
+    for seed in (google, box):
+        census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9)], at=AT)
+    assert census.own_site(conn, "https://policies.google.com/terms?hl=en") == "google.com"
+    assert census.own_site(conn, "https://docs.google.com/document/d/abc/edit") is None     # anyone's Google Doc
+    assert census.own_site(conn, "https://www.box.com/legal/termsofservice/") == "box.com"  # the graded page itself
+    assert census.own_site(conn, "https://app.box.com/s/abc123") is None                    # anyone's shared file
+    assert census.own_site(conn, "https://unknown.test/terms") is None                      # not in the census
 
 
 def test_saving_replaces_a_documents_rows_and_shares_add_up(conn):
@@ -284,7 +297,7 @@ def test_drop_returns_what_it_removed(conn):
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `uv run pytest -q tests/test_census.py -k "site or saving or ranked or standing or drop"`
+Run: `uv run pytest -q tests/test_census.py -k "site or publish or saving or ranked or standing or drop"`
 Expected: FAIL (`AttributeError: module 'app.census' has no attribute 'save'`).
 
 - [ ] **Step 3: Implement** the functions above in `app/census.py`.
@@ -686,7 +699,7 @@ git commit -m "Add /radar: what popular services' terms say today"
 - Test: `tests/test_bot.py`
 
 **Interfaces:**
-- Consumes: `census.standing_line`, `census.site` (Task 3), `advocate.EphemeralCache`, button data `wa` and `cl` (Lane 0), `agent.subscribe`, `find_terms_url`.
+- Consumes: `census.standing_line`, `census.own_site` (Task 3), `advocate.EphemeralCache`, button data `wa` and `cl` (Lane 0), `agent.subscribe`, `find_terms_url`.
 - Produces:
   - `bot.names_in(text: str) -> list[str]`: the names in a several-services message, or `[]`. A leading cue is required and removed, ignoring case: `/watch`, `watch`, `i use`, `i'm using` or `we use`. The rest is split on commas, semicolons, new lines, ` and ` and `&`; each piece is stripped of spaces and trailing punctuation and kept if it fully matches `taps.SERVICE_NAME` and is not in `NOT_SERVICES`; repeats (ignoring case) are dropped. The answer is `[]` unless two to eight names remain.
   - `bot.WATCH_OFFERS = advocate.EphemeralCache(600, 64 * 1024)`.
@@ -694,7 +707,7 @@ git commit -m "Add /radar: what popular services' terms say today"
 
 Behaviour and exact copy:
 
-- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.standing_line(conn, census.site(url))` is not `None`, send `<b>{Name}</b> today: {line}` and, on the next line, `Now reading a year of its past versions…`. The rest of `/watch` is unchanged.
+- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.own_site(conn, url)` gives a domain, send `<b>{Name}</b> today: {line}` (the line is `census.standing_line(conn, domain)`) and, on the next line, `Now reading a year of its past versions…`. A page that is not the census service's own gets no such line: a Google Doc is not Google's terms. The rest of `/watch` is unchanged.
 - **Offer.** When `names_in` finds names (for `/watch …` and for a plain message), send `Watch these 3? <b>Spotify</b>, <b>Netflix</b>, <b>Uber</b>` with buttons `Yes, watch all` (`wa:<ref>`) and `No` (`n`). Names are shown with their first letter capitalised.
 - **Yes, watch all.** Take the offer out of `WATCH_OFFERS`. If it is gone: `That offer has expired. Send me the names again.` Otherwise, inside one progress bubble, subscribe to each in turn with the stage `2 of 3: Netflix…`, then send one closing message:
 
@@ -769,11 +782,26 @@ async def test_watch_says_what_a_census_service_says_today(conn, tg, monkeypatch
     await say(conn, tg, 1, "/watch https://acme.test/terms")
     first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b> today:"))
     assert "🔴 binding arbitration (census, " in first and first.endswith("Now reading a year of its past versions…")
+
+
+async def test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Google", "https://policies.google.com/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    seen = []
+
+    async def subscribe(conn_, cl_, user, name, url, on_stage=None):
+        seen.append(url)
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+    await say(conn, tg, 1, "/watch https://docs.google.com/document/d/abc/edit")
+    assert seen and not any(" today: " in t for t in tg.to(1))   # watched, but never with Google's grades
 ```
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `uv run pytest -q tests/test_bot.py -k "names_in or several_names or census_service"`
+Run: `uv run pytest -q tests/test_bot.py -k "names_in or several_names or census_service or platforms_grades"`
 Expected: FAIL (`AttributeError: module 'app.bot' has no attribute 'names_in'`).
 
 - [ ] **Step 3: Implement** in `app/bot.py`. In `handle`, look for several names before the single-name suggestion and before treating the text as a question.
@@ -801,12 +829,12 @@ Do this only after Lane 2 has merged and your branch is rebased on it. It is the
 - Test: `tests/test_census.py`, `tests/test_wrapped.py`
 
 **Interfaces:**
-- Consumes: `wrapped.WrappedStats.comparison` and `card.lines` (Lane 2), `census.shares`, `census.site`.
+- Consumes: `wrapped.WrappedStats.comparison` and `card.lines` (Lane 2), `census.shares`, `census.own_site`.
 - Produces:
   - `census.FLAG_PHRASES: dict[str, str]`: a verb phrase per flag that reads after "Your services" (`arbitration: "force arbitration"`, `auto_renews: "renew automatically"`, `data_sharing: "share or sell your data"`, `unilateral_changes: "let themselves change the terms"`, `content_licence: "take a broad licence to your content"`, `hard_to_cancel: "make cancelling hard"`, and one for each privacy flag in the same style).
   - `census.MIN_COMPARED = 5`, `census.MIN_GAP = 10`.
   - `census.comparison(conn, domains: Sequence[str]) -> str`: among the given domains that are in the census (at least `MIN_COMPARED`, else `""`), for each flag compare the share of them where it is found with the census-wide share; return `Your services {phrase} more often than most: {theirs}% against {census}%.` for the flag with the largest gap of at least `MIN_GAP` points, else `""`.
-  - `wrapped.stats` sets `comparison` from the member's services (`census.site(svc.terms_url)` for each).
+  - `wrapped.stats` sets `comparison` from the member's services (`census.own_site(conn, svc.terms_url)` for each, leaving out `None`).
 
 - [ ] **Step 1: Write the failing test** in `tests/test_census.py`
 

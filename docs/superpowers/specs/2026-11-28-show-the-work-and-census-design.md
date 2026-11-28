@@ -254,7 +254,10 @@ SHA-256 and when it was graded. Every flag gets a row, found or not, so shares c
 is separate from `services` and `snapshots` on purpose: the census must not create fake history or
 interfere with how a watched service is named. `services.domain` holds the terms page's host, not
 its registrable domain, so a member's services are matched in Python with
-`discover.registrable_domain`, never by a plain SQL join.
+`discover.registrable_domain`, never by a plain SQL join. A page anyone can publish on a graded
+service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's
+terms: a watched page is matched only when it passes the shared-host check
+(`discover.is_user_content`) or is the graded page itself.
 
 **3.5 Running it.** Owner commands:
 
