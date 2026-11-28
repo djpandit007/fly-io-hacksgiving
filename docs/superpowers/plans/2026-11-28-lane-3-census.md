@@ -364,11 +364,11 @@ git commit -m "Store the census and read shares, rankings and a service's standi
 - Produces:
   - `memory.ClauseMetadata.site: str = ""`; `memory.remember(..., site: str = "", public: bool = True)` (both keyword-only, both stored in the vector's metadata).
   - `benchmark.TOP_K = 200`.
-  - `benchmark.Benchmark.gentler: list[str]` **replaces** `comparable_services`: up to three services of the cohort whose severity is strictly below this clause's, gentlest first. `Benchmark.line(category)` appends ` Gentler: A, B, C.` when the list is not empty.
+  - `benchmark.Benchmark.gentler: list[str]` **replaces** `comparable_services`: up to three **census** services of the cohort whose severity is strictly below this clause's, gentlest first. Only a match with a non-empty `site` can be named: a service some member watches is counted in the cohort but never named, because its name is whatever that member's watch was called and naming it would show one member what another watches. `Benchmark.line(category)` appends ` Gentler: A, B, C.` when the list is not empty.
   - `benchmark.from_matches(matches, severity, exclude_service=None, exclude_site=None)` and `benchmark.benchmark_clause(gw, text, category, severity, exclude_service=None, *, exclude_site=None, vector=None)`: a match is left out when its `service` equals `exclude_service` or its non-empty `site` equals `exclude_site`.
   - `agent._change_benchmark` passes `exclude_site=discover.registrable_domain(<host of svc.terms_url>)`.
   - `census.vector_id(domain, role, flag) -> str`: `f"census-{domain}-{role}-{flag}"`.
-  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted.
+  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted. It tries every clause: one that fails is logged by exception type and skipped. `memory.similar` (the "wording you already accepted" lines) leaves out census clauses, which are matches with a non-empty `site`.
   - `async census.unpublish(gw: Gateway, rows: list[CensusRow]) -> int`: the same upsert for each located row with `public=False`, so benchmarks' `public: true` filter leaves it out.
 
 - [ ] **Step 1: Write the failing tests**
@@ -465,7 +465,7 @@ git commit -m "Publish census clauses and name gentler services in the benchmark
   - `census.RunSummary(BaseModel)`: `graded: int = 0`, `unchanged: int = 0`, `failed: list[str] = []`, `published: int = 0`.
   - `async census.run(conn, cl, seeds: Sequence[Seed], *, notify: Callable[[str], Awaitable[None]] | None = None) -> RunSummary`.
 
-How `run` works: take the first `MAX_SERVICES` seeds. At most `CONCURRENCY` services at a time, for each of a service's documents (terms, then privacy when the seed has one): read it with `read_page`. If reading raises or the text does not pass `looks_like`, and the role is `terms`, try `discover.find_terms_url(seed.name, cl)` once and read that instead. If there is still no text that looks right, add `"{name} ({role})"` to `failed` and move on. If `graded_sha` equals the text's `sha`, count it `unchanged`. Otherwise `grade(cl.ai, …)`, `save`, and, when `cl.pinecone` is set, `publish`. Any exception for one document adds it to `failed` and never stops the run. After every `PROGRESS_EVERY` services, `await notify(f"Census: {done} of {total} services done…")`.
+How `run` works: take the first `MAX_SERVICES` seeds. At most `CONCURRENCY` services at a time, for each of a service's documents (terms, then privacy when the seed has one): read it with `read_page`. If reading raises or the text does not pass `looks_like`, and the role is `terms`, try `discover.find_terms_url(seed.name, cl)` once and read that instead. If there is still no text that looks right, add `"{name} ({role})"` to `failed` and move on. If `graded_sha` equals the text's `sha`, count it `unchanged`. Otherwise `grade(cl.ai, …)`, note which of the document's stored flags had a clause, `save`, and, when `cl.pinecone` is set, `publish`, then `unpublish` the noted rows whose flag was not published this time: a clause that is no longer there must stop counting in benchmarks. Any exception for one document adds it to `failed` and never stops the run. After every `PROGRESS_EVERY` services, `await notify(f"Census: {done} of {total} services done…")`.
 
 Owner commands and exact replies:
 
@@ -473,10 +473,10 @@ Owner commands and exact replies:
 |---|---|
 | `/census`, nothing graded | `Census: 82 services listed, none graded yet. Send /census run to start.` |
 | `/census`, graded | `Census: 82 services listed, 61 graded (118 documents), last graded 29 Nov 2026.` |
-| `/census run` | `Census started: 82 services. I'll report as it goes.` then progress lines, then `Census finished: 118 documents graded, 3 unchanged, 2 failed (Acme (terms), Beta (privacy)), 412 clauses published.` (no bracket when none failed) |
+| `/census run` | `Census started: 82 services. I'll report as it goes.` then progress lines, then `Census finished: 118 documents graded, 3 unchanged, 2 failed (Acme (terms), Beta (privacy)), 412 clauses published.` (no bracket when none failed; at most ten names, then `and N more`) |
 | `/census run` while one runs | `A census run is already going.` |
 | the run itself raised | `Census stopped: RuntimeError.` |
-| `/census drop spotify.com` | `Dropped spotify.com: 12 rows removed, 5 clauses withdrawn from benchmarks.` or `Nothing in the census for spotify.com.` |
+| `/census drop spotify.com` | `Dropped spotify.com: 12 rows removed, 5 clauses withdrawn from benchmarks.` or `Nothing in the census for spotify.com.` With Pinecone configured the clauses are withdrawn first and the rows deleted only when every located clause was withdrawn; otherwise `Couldn't withdraw every clause for spotify.com from benchmarks, so nothing was dropped. Try again.` |
 | `/census anything-else` | `Usage: /census, /census run, or /census drop <domain>.` (escaped) |
 
 The run happens in a background task that the bot keeps a reference to, inside `sprite.stay_awake("census", expire="10m")`, and reports to the owner's chat.
