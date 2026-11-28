@@ -551,9 +551,9 @@ async def test_member_claiming_ownership_later_gets_the_owner_menu(conn, tg):
 
 async def test_help_and_welcome_carry_buttons(conn, tg):
     await say(conn, tg, 2, "/start join-code")
-    assert tg.last(2)["buttons"] == bot.help_buttons()
+    assert tg.last(2)["buttons"] == bot.help_buttons(conn)
     await say(conn, tg, 2, "/help")
-    assert tg.last(2)["buttons"] == bot.help_buttons()
+    assert tg.last(2)["buttons"] == bot.help_buttons(conn)
 
 
 async def test_help_buttons_do_what_the_commands_do(conn, tg):
@@ -577,7 +577,7 @@ async def test_help_publishes_jurisdiction_and_redline(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/help")
     assert "/jurisdiction" in tg.to(2)[-1] and "/redline" in tg.to(2)[-1] and "/members" not in tg.to(2)[-1]
     assert "/dashboard" not in tg.to(2)[-1]
-    labels = {label for row in bot.help_buttons() for label, _ in row}
+    labels = {label for row in bot.help_buttons(conn) for label, _ in row}
     assert labels == {"👀 Watch a service", "📋 My list", "⏰ Deadlines", "🔎 How checks work"}
 
 
@@ -983,7 +983,7 @@ async def test_statement_is_not_sent_to_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "my password is hunter2")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons()
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons(conn)
     assert asked == []
 
 
@@ -1015,7 +1015,7 @@ async def test_greeting_gets_pointer_not_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "thanks")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons()
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons(conn)
     assert asked == []
 
 
@@ -1346,11 +1346,12 @@ def demo_tap():
 
 
 async def test_the_showcase_button_appears_only_when_a_service_is_named(conn, tg, monkeypatch):
+    real_company(conn)   # adopted by the owner when the bot is claimed
     showcase(monkeypatch, "")
-    assert bot.help_buttons()[0][0][0] != "🎬 See a real alert"
+    assert bot.help_buttons(conn)[0][0][0] != "🎬 See a real alert"
     showcase(monkeypatch)
-    assert bot.help_buttons()[0] == [("🎬 See a real alert", "v1:h:demo")]
     await say(conn, tg, 1, "/start owner-code")
+    assert bot.help_buttons(conn)[0] == [("🎬 See a real alert", "v1:h:demo")]
     await say(conn, tg, 2, "/start join-code")
     assert "Three things to try:" in tg.to(2)[0] and tg.last(2)["buttons"][0] == [("🎬 See a real alert", "v1:h:demo")]
 
@@ -1379,7 +1380,7 @@ async def test_see_a_real_alert_with_nothing_to_show(conn, tg, monkeypatch):
     showcase(monkeypatch)
     await say(conn, tg, 1, "/start owner-code")
     await bot.handle(conn, CL, tg, demo_tap())
-    assert tg.to(1)[-1] == "There is no alert to show on this bot yet."
+    assert tg.to(1)[-1] == "There is no alert to show on this bot yet. Try /watch spotify to start your own list."
 
 
 async def test_the_welcome_offers_two_things_to_try_without_a_showcase(conn, tg, monkeypatch):
@@ -1418,7 +1419,7 @@ async def test_see_a_real_alert_never_shows_a_look_alike_the_owner_does_not_watc
     for chat in (2, 3):
         watch(conn, users.by_chat(conn, chat), url=fake.terms_url)
     await bot.handle(conn, CL, tg, member_tap())
-    assert tg.to(2)[-1] == "There is no alert to show on this bot yet."   # the owner watches no Spotify
+    assert tg.to(2)[-1] == bot.NO_SHOWCASE   # the owner watches no Spotify
     real = real_company(conn, name="Spotify", url="https://www.spotify.com/legal/end-user-agreement/")
     conn.execute("UPDATE services SET name = 'SPOTIFY' WHERE id = ?", (real.id,))   # same name, ignoring case
     watch(conn, users.owner(conn), url=real.terms_url)
@@ -1493,6 +1494,7 @@ async def test_a_card_that_cannot_be_built_subscribes_nobody_and_counts_an_error
 
 async def test_the_welcome_says_what_the_bot_does_before_the_things_to_try(conn, tg, monkeypatch):
     showcase(monkeypatch)
+    real_company(conn)
     await say(conn, tg, 1, "/start owner-code")
     await say(conn, tg, 2, "/start join-code")
     welcome = tg.to(2)[0]
@@ -1540,3 +1542,63 @@ async def test_the_redline_tap_with_nothing_held_sends_no_draft(conn, tg):
     await say(conn, tg, 1, "/start owner-code")
     await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
     assert tg.called("draft") == [] and (1, bot.advocate.CONTRACT_GONE) in tg.sent
+
+
+SHOWCASE_BUTTON = ("🎬 See a real alert", "v1:h:demo")
+
+
+def all_buttons(message):
+    return [b for row in message["buttons"] or [] for b in row]
+
+
+async def test_a_showcase_with_nothing_to_show_hides_its_button_and_warns_only_the_owner(conn, tg, monkeypatch):
+    showcase(monkeypatch, "Spotfy")   # a typo: no service the owner watches has that name
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    welcome, help_ = tg.messages[-2], tg.messages[-1]
+    assert "Two things to try:" in welcome["text"] and "See a real alert" not in welcome["text"]
+    assert SHOWCASE_BUTTON not in all_buttons(help_)
+    await say(conn, tg, 2, "/help")
+    assert SHOWCASE_BUTTON not in all_buttons(tg.last(2)) and "FP_SHOWCASE_SERVICE" not in tg.to(2)[-1]
+    await say(conn, tg, 1, "/help")
+    assert SHOWCASE_BUTTON not in all_buttons(tg.last(1))
+    assert tg.to(1)[-1].endswith(
+        "\n\n⚠️ FP_SHOWCASE_SERVICE is “Spotfy”, but I have no change of a service you watch by that name to show, "
+        "so the “See a real alert” button is hidden.")
+
+
+async def test_the_owners_warning_escapes_the_showcase_name(conn, tg, monkeypatch):
+    showcase(monkeypatch, "<b>Tom & Jerry</b>")
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 1, "/help")
+    assert "“&lt;b&gt;Tom &amp; Jerry&lt;/b&gt;”" in tg.to(1)[-1]
+
+
+async def test_a_showcase_with_something_to_show_has_its_button_for_everyone(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    welcome, help_ = tg.messages[-2], tg.messages[-1]
+    assert "Three things to try:" in welcome["text"] and all_buttons(help_)[0] == SHOWCASE_BUTTON
+    for chat in (1, 2):
+        await say(conn, tg, chat, "/help")
+        assert all_buttons(tg.last(chat))[0] == SHOWCASE_BUTTON and "FP_SHOWCASE_SERVICE" not in tg.to(chat)[-1]
+
+
+async def test_a_pre_answered_tap_refused_at_the_ceiling_is_told_in_the_chat_once(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 2)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    await say(conn, tg, 2, "/help")
+    await say(conn, tg, 2, "/list")
+    sent = len(tg.to(2))
+    slow = Incoming(chat_id=2, kind="tap", data=bot.taps.build("w", "gamma"), callback_id=None, message_id=5)
+    await bot.handle(conn, None, tg, slow)   # main.py answered "On it…" and dropped its buttons already
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    await bot.handle(conn, None, tg, slow)
+    await say(conn, tg, 2, "/watch beta")
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and tg.called("answer") == []

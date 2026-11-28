@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from app import agent, mail, users
+from app import agent, mail, quota, users
 from app.agent import Clients, plain
 from app.config import settings
 from app.db import User
@@ -135,9 +135,21 @@ async def resolve_sender(conn: sqlite3.Connection, cl: Clients, msg: mail.Messag
     return None
 
 
+def _may_check(conn: sqlite3.Connection, user: User) -> bool:
+    """One of today's checks (a document, link or body to read), as a Telegram document or link spends."""
+    return quota.allowed(conn, user, "check", quota.CHECKS_PER_DAY)
+
+
+def _checks_limit() -> str:
+    return quota.CHECKS_LIMIT.format(n=quota.CHECKS_PER_DAY)
+
+
 async def _attachments(conn: sqlite3.Connection, cl: Clients, user: User, msg: mail.Message) -> list[str | Outgoing]:
     cards: list[str | Outgoing] = []
     for att in [a for a in msg.attachments if (a.filename or "").lower().endswith(PARSEABLE)][:MAX_ATTACHMENTS]:
+        if not _may_check(conn, user):  # the rest are not read either
+            cards.append(_checks_limit())
+            break
         content = await mail.download_attachment(cl.mail, msg, att)
         if content is None:
             cards.append(
@@ -155,6 +167,8 @@ async def _terms_update(
     url = await find_terms_url(domain, cl)
     if not url:
         return [f"I couldn't find the terms page for {esc(domain)}. Send me the link and I'll watch it."]
+    if not agent.is_onboarded(conn, url) and not quota.allowed(conn, user, "new_service", quota.NEW_SERVICES_PER_DAY):
+        return [quota.NEW_SERVICES_LIMIT.format(n=quota.NEW_SERVICES_PER_DAY)]
     svc, past = await agent.subscribe(conn, cl, user, display_name(domain), url)
     cards: list[str | Outgoing] = [
         f"Now watching <b>{esc(svc.name)}</b> — {esc(svc.terms_url)}\n{agent.documents_line(conn, svc)}"
@@ -193,6 +207,11 @@ async def process(
     user = await resolve_sender(conn, cl, msg, text)
     if user is None:
         return
+    # Metered like Telegram: one of today's messages per email, told once a day by email past the ceiling.
+    if (gate := quota.ceiling(conn, user)) != "ok":
+        if gate == "tell":
+            await mail.respond(cl.mail, msg, quota.MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY) + FOOTER)
+        return
     subject = (msg.subject or "").strip()
 
     try:
@@ -201,10 +220,11 @@ async def process(
         elif UPDATE_SUBJECT.search(subject) and (domain := original_sender_domain(msg, text)):
             cards = await _terms_update(conn, cl, tg, user, domain)
         elif (link := next((u for u in URL.findall(text) if TERMS_LINK.search(urlparse(u).path)), None)):
-            cards = [await agent.check_url(cl, link, conn=conn, user=user)]
+            cards = [await agent.check_url(cl, link, conn=conn, user=user) if _may_check(conn, user) else _checks_limit()]
         elif len(text) >= MIN_BODY_CHARS:
             title = subject.removeprefix("Fwd: ").removeprefix("Fw: ") or "Forwarded email"
-            cards = [await agent.verdict_card(cl, title, text, conn=conn, user=user)]
+            cards = [await agent.verdict_card(cl, title, text, conn=conn, user=user)
+                     if _may_check(conn, user) else _checks_limit()]
         else:
             cards = []
     except Exception as exc:  # noqa: BLE001

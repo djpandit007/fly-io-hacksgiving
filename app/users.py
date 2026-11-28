@@ -78,9 +78,15 @@ def owner(conn: sqlite3.Connection) -> User | None:
 
 
 def _ensure_owner(conn: sqlite3.Connection, chat_id: int, name: str = "") -> User:
+    """The owner row for this chat, created or promoted if need be.
+
+    Adoption is a one-time migration: it runs when the owner row is first created or claimed, or while
+    the single-owner record is still there. A service that a member watches and then drops later is not
+    adopted, so it never joins the owner's watchlist (or becomes eligible as the showcase) by accident."""
     with transaction(conn):
         conn.execute("UPDATE users SET role = 'member' WHERE role = 'owner' AND chat_id IS NOT ?", (chat_id,))
         existing = by_chat(conn, chat_id)
+        migrate = existing is None or existing.role != "owner" or get_kv(conn, "owner_chat") is not None
         if existing:
             conn.execute("UPDATE users SET role = 'owner', status = 'active' WHERE id = ?", (existing.id,))
         else:
@@ -90,7 +96,8 @@ def _ensure_owner(conn: sqlite3.Connection, chat_id: int, name: str = "") -> Use
             )
     user = by_chat(conn, chat_id)
     assert user
-    adopt_legacy(conn, user)
+    if migrate:
+        adopt_legacy(conn, user)
     return user
 
 

@@ -130,21 +130,23 @@ SHOWCASE_INTRO = (
     "I've added <b>{name}</b> to your watchlist so you'll hear when it changes again; "
     "tap Unwatch on the card to undo that."
 )
-# The showcase card's peer benchmark is paid for once per change, not once per tap: report_for's
-# per-change caches (embedding vector and benchmark, keyed by change id), shared by every tap.
+# The showcase card's model and benchmark calls are paid for once per change, not once per tap:
+# report_for's per-change caches (embedding vector and benchmark, keyed by change id), shared by every
+# tap. A member who watches other services still makes one precedents query on each tap.
 SHOWCASE_VECTORS: dict[int, list[float]] = {}
 SHOWCASE_BENCHMARKS: dict[int, Benchmark | None] = {}
-NO_SHOWCASE = "There is no alert to show on this bot yet."
+NO_SHOWCASE = "There is no alert to show on this bot yet. Try /watch spotify to start your own list."
+SHOWCASE_HIDDEN = (
+    "⚠️ FP_SHOWCASE_SERVICE is “{name}”, but I have no change of a service you watch by that name to show, "
+    "so the “See a real alert” button is hidden."
+)
 # Fixed copy: the tap is already answered, and the exception's text is never shown.
 SHOWCASE_FAILED = "I couldn't open that alert just now. Try again in a moment."
 
 PRIVATE = "This is a private Fine Print bot: {hint}."
-MESSAGES_LIMIT = "That's today's limit of {n} messages on this shared bot. It resets at midnight UTC."
-NEW_SERVICES_LIMIT = (
-    "That's today's limit of {n} new services on this shared bot. Services someone already watches are still "
-    "instant. The limit resets at midnight UTC."
-)
-CHECKS_LIMIT = "That's today's limit of {n} documents and links on this shared bot. It resets at midnight UTC."
+MESSAGES_LIMIT = quota.MESSAGES_LIMIT
+NEW_SERVICES_LIMIT = quota.NEW_SERVICES_LIMIT
+CHECKS_LIMIT = quota.CHECKS_LIMIT
 QUESTIONS_LIMIT = "That's today's limit of {n} questions on this shared bot. It resets at midnight UTC."
 
 ASK_USAGE = (
@@ -166,15 +168,23 @@ def help_text(user: User) -> str:
     return HELP.format(email=_email_help()) + (OWNER_HELP if user.is_owner else "")
 
 
-def help_buttons() -> Buttons:
-    """The help buttons, led by "See a real alert" when the owner names a showcase service."""
-    return ([[SHOWCASE_BUTTON]] if settings.showcase_service else []) + HELP_ROWS
+def help_buttons(conn: sqlite3.Connection) -> Buttons:
+    """The help buttons, led by "See a real alert" when there is a showcase change to open."""
+    return ([[SHOWCASE_BUTTON]] if agent.showcase_change(conn) else []) + HELP_ROWS
 
 
-def _tries() -> str:
-    if settings.showcase_service:
+def _tries(conn: sqlite3.Connection) -> str:
+    if agent.showcase_change(conn):
         return TRIES.format(count="Three", showcase=TRY_SHOWCASE)
     return TRIES.format(count="Two", showcase="")
+
+
+def _showcase_warning(conn: sqlite3.Connection, user: User) -> str:
+    """For the owner's /help: a showcase is named but there is nothing to show, so its button is hidden."""
+    name = settings.showcase_service.strip()
+    if not user.is_owner or not name or agent.showcase_change(conn):
+        return ""
+    return "\n\n" + SHOWCASE_HIDDEN.format(name=esc(name))
 
 
 def _name_for(host: str) -> str:
@@ -209,8 +219,9 @@ async def setup(conn: sqlite3.Connection, tg: Telegram) -> None:
         await set_owner_menu(tg, owner.chat_id)
 
 
-async def _send_help(tg: Telegram, user: User, prefix: str = "") -> None:
-    await tg.send(user.chat_id, prefix + help_text(user), buttons=help_buttons())
+async def _send_help(conn: sqlite3.Connection, tg: Telegram, user: User, prefix: str = "") -> None:
+    text = prefix + help_text(user) + _showcase_warning(conn, user)
+    await tg.send(user.chat_id, text, buttons=help_buttons(conn))
 
 
 async def _ask_which_service(tg: Telegram, chat: int) -> None:
@@ -223,13 +234,13 @@ def _suggested(text: str) -> str | None:
     return name if name and name.lower() not in NOT_SERVICES else None
 
 
-async def _suggest_or_point(tg: Telegram, chat: int, text: str) -> None:
+async def _suggest_or_point(conn: sqlite3.Connection, tg: Telegram, chat: int, text: str) -> None:
     if name := _suggested(text):
         label = _name_for(name) if "." in name else name.capitalize()
         await tg.send(chat, f"Watch <b>{esc(label)}</b>?",
                       buttons=[[("Yes, watch it", taps.build("w", name)), ("No", taps.build("n"))]])
     else:
-        await tg.send(chat, POINTER, buttons=help_buttons())
+        await tg.send(chat, POINTER, buttons=help_buttons(conn))
 
 
 async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str) -> User | None:
@@ -237,7 +248,7 @@ async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str
     owner = users.claim_owner(conn, msg.chat_id, arg, msg.name)
     if owner:
         await set_owner_menu(tg, msg.chat_id)
-        await _send_help(tg, owner, "You're the owner of this Fine Print bot.\n\n")
+        await _send_help(conn, tg, owner, "You're the owner of this Fine Print bot.\n\n")
         return owner
     member = users.join_member(conn, arg, chat_id=msg.chat_id, name=msg.name)
     if member:
@@ -245,8 +256,8 @@ async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str
             f"\nForward terms emails, receipts and contracts to <b>{esc(settings.agentmail_address)}</b> after /email.\n"
             if settings.agentmail_address else ""
         )
-        await tg.send(msg.chat_id, WELCOME.format(name=esc(msg.name or "there"), tries=_tries(), forward=forward))
-        await _send_help(tg, member)
+        await tg.send(msg.chat_id, WELCOME.format(name=esc(msg.name or "there"), tries=_tries(conn), forward=forward))
+        await _send_help(conn, tg, member)
         return member
     if users.is_join_code(arg) and not users.has_room(conn):
         await tg.send(msg.chat_id, users.FULL)
@@ -532,8 +543,12 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
     tap = taps.parse(msg.data)
     outcome = "ok"
     user = users.active(users.by_chat(conn, msg.chat_id))
-    if user is not None and not quota.allowed(conn, user, "message", quota.MESSAGES_PER_DAY):
-        await t.answer(MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
+    # A slow tap was answered ("On it…") before it queued, so its refusal goes to the chat, once a day.
+    if user is not None and (gate := quota.ceiling(conn, user, tell=t.answered)) != "ok":
+        if not t.answered:
+            await t.answer(MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
+        elif gate == "tell":
+            await tg.send(msg.chat_id, MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
         return
     try:
         if user is None:
@@ -756,9 +771,8 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
     cmd, arg = cmd.lower().split("@")[0], arg.strip()
 
     user = users.active(users.by_chat(conn, msg.chat_id))
-    if user is not None and not quota.allowed(conn, user, "message", quota.MESSAGES_PER_DAY):
-        # Told once a day; replying to every message past the ceiling would let one member flood the queue.
-        if quota.take(conn, "message_notice", user.id, 1):
+    if user is not None and (gate := quota.ceiling(conn, user)) != "ok":
+        if gate == "tell":
             await tg.send(msg.chat_id, MESSAGES_LIMIT.format(n=quota.MESSAGES_PER_DAY))
         return
     if cmd == "/start" and (user is None or arg):
@@ -810,7 +824,7 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
             return
 
         if cmd in ("/start", "/help"):
-            await _send_help(tg, user)
+            await _send_help(conn, tg, user)
         elif cmd == "/watch":
             await _watch(conn, cl, tg, user, arg, msg.message_id)
         elif used == "/ask":
@@ -844,7 +858,7 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
                 card = await agent.check_url(cl, m.group(0), on_stage=w.stage, conn=conn, user=user)
             await _reply(conn, tg, chat, [card], msg.message_id)
         else:
-            await _suggest_or_point(tg, chat, msg.text)
+            await _suggest_or_point(conn, tg, chat, msg.text)
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         if used == "/ask":  # the exception's text could carry the question: log and show neither

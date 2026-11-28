@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, date, datetime
+from typing import Literal
 
 from app.db import User, get_kv, set_kv
 
@@ -17,7 +18,15 @@ SCOUT_CHECKS_PER_DAY = 10  # one-off link checks that fall back to a Scout brows
 NEW_SERVICES_PER_DAY = 5   # watches that have to read a service no one watches yet
 CHECKS_PER_DAY = 15        # documents and links sent for a check
 QUESTIONS_PER_DAY = 30     # /ask questions
-MESSAGES_PER_DAY = 200     # every message and tap: the backstop for paths with no limit of their own
+MESSAGES_PER_DAY = 200     # every message, tap and email: the backstop for paths with no limit of their own
+
+# What a member is told at each limit, by Telegram and by email alike.
+MESSAGES_LIMIT = "That's today's limit of {n} messages on this shared bot. It resets at midnight UTC."
+NEW_SERVICES_LIMIT = (
+    "That's today's limit of {n} new services on this shared bot. Services someone already watches are still "
+    "instant. The limit resets at midnight UTC."
+)
+CHECKS_LIMIT = "That's today's limit of {n} documents and links on this shared bot. It resets at midnight UTC."
 
 
 def _key(name: str, user_id: int) -> str:
@@ -47,3 +56,14 @@ def allowed(conn: sqlite3.Connection, user: User, name: str, limit: int) -> bool
 def exhausted(conn: sqlite3.Connection, user: User, name: str, limit: int) -> bool:
     """Whether a member who is not the owner has none of today's `name` allowance left. Never writes."""
     return not user.is_owner and _used(conn, name, user.id, datetime.now(UTC).date().isoformat()) >= limit
+
+
+def ceiling(conn: sqlite3.Connection, user: User, *, tell: bool = True) -> Literal["ok", "tell", "quiet"]:
+    """Spend one of today's messages (a Telegram message or tap, or an email). "ok" when one was left.
+
+    Past the ceiling, "tell" the first time today (so the member is told once, by whatever channel asked)
+    and "quiet" after: replying to everything past the ceiling would let one member flood the queue.
+    `tell=False` leaves the once-a-day notice for later, for a caller that can say it some other way."""
+    if allowed(conn, user, "message", MESSAGES_PER_DAY):
+        return "ok"
+    return "tell" if tell and take(conn, "message_notice", user.id, 1) else "quiet"

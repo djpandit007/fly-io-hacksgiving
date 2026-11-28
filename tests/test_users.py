@@ -63,6 +63,33 @@ def test_legacy_data_is_adopted_by_owner(conn):
     assert db.get_kv(conn, "owner_chat") is None
 
 
+def test_a_service_orphaned_later_is_not_adopted_by_the_owner(conn, monkeypatch):
+    from app import agent
+
+    monkeypatch.setattr(users, "settings", settings.model_copy(update={"owner_chat_id": 9}))
+    early = agent.add_service(conn, "Early", "https://early.test/terms")
+    owner = users.owner(conn)   # the owner row is created now: what came before is adopted once
+    assert [s.id for s in agent.services_for(conn, owner.id)] == [early.id]
+    member = users.join_member(conn, "join-code", chat_id=5)
+    late = agent.add_service(conn, "Late", "https://late.test/terms")
+    conn.execute("INSERT INTO subscriptions (user_id, service_id, created_at) VALUES (?, ?, ?)", (member.id, late.id, db.now()))
+    assert agent.unsubscribe(conn, member, late.id)
+    assert users.claim_owner(conn, 6, "not-the-code") is None   # what /start x from anyone does
+    assert users.owner(conn).id == owner.id
+    assert [s.id for s in agent.services_for(conn, owner.id)] == [early.id]
+
+
+def test_a_legacy_owner_record_is_still_adopted_when_the_owner_is_configured(conn, monkeypatch):
+    from app import agent
+
+    monkeypatch.setattr(users, "settings", settings.model_copy(update={"owner_chat_id": 9}))
+    owner = users.owner(conn)
+    old = agent.add_service(conn, "Old", "https://old.test/terms")
+    db.set_kv(conn, "owner_chat", "9")   # a pre-v2 record still waiting to be adopted
+    users.owner(conn)
+    assert [s.id for s in agent.services_for(conn, owner.id)] == [old.id] and db.get_kv(conn, "owner_chat") is None
+
+
 def test_legacy_calendar_token_maps_to_owner(conn, monkeypatch):
     owner = users.claim_owner(conn, 1, "owner-code")
     monkeypatch.setattr(users, "settings", settings.model_copy(update={"calendar_token": settings.calendar_token.__class__("legacy")}))
