@@ -24,33 +24,28 @@ MAX_CANDIDATES = 3
 CLAUSE_CHARS = 2_000
 STATE_BUDGET_CHARS = 60_000
 
-# Words that a section stating each flag is likely to use; they pick the sections Jev is asked about.
+# Flags that ask whether something is missing. A window without the relevant section looks as if the
+# right were missing, so every window must agree; and an absence has no clause to quote.
+ABSENCE_FLAGS = frozenset({"indefinite_retention", "no_deletion_right"})
+
+# Stems that a section stating each flag is likely to use; a word of the text matches a stem it starts
+# with. They pick the sections Jev is asked about, so words found in most sections of any terms are left out.
 FLAG_WORDS: dict[str, frozenset[str]] = {
     # consumer_tos
-    "auto_renews": frozenset({"renew", "renews", "renewal", "automatically", "subscription", "subscriptions",
-                              "trial", "recurring"}),
-    "arbitration": frozenset({"arbitration", "arbitrate", "arbitrator", "class", "waive", "waiver", "dispute",
-                              "disputes"}),
-    "data_sharing": frozenset({"share", "sharing", "sell", "sale", "third", "parties", "partners",
-                               "advertising"}),
-    "unilateral_changes": frozenset({"change", "changes", "modify", "amend", "update", "revise", "discretion",
-                                     "continued"}),
-    "content_licence": frozenset({"licence", "license", "content", "upload", "sublicense", "royalty",
-                                  "worldwide", "perpetual"}),
-    "hard_to_cancel": frozenset({"cancel", "cancellation", "cancelling", "canceling", "terminate", "notice",
-                                 "writing", "phone"}),
+    "auto_renews": frozenset({"renew", "automatic", "recurr", "subscript", "trial"}),
+    "arbitration": frozenset({"arbitrat", "waive", "dispute", "class", "jury"}),
+    "data_sharing": frozenset({"share", "sharing", "sell", "sold", "sale", "advertis", "partner", "affiliat"}),
+    "unilateral_changes": frozenset({"modif", "amend", "revis", "discretion", "sole", "unilateral"}),
+    "content_licence": frozenset({"licen", "sublicen", "royalt", "worldwide", "perpetual", "irrevocab", "upload"}),
+    "hard_to_cancel": frozenset({"cancel", "terminat", "phone", "telephon", "letter", "advance"}),
     # privacy_and_ai
-    "ai_model_training": frozenset({"train", "training", "ai", "artificial", "intelligence", "machine",
-                                    "learning", "models"}),
-    "data_broker_sale": frozenset({"sell", "sale", "rent", "brokers", "broker", "third", "parties", "trade"}),
-    "biometric_or_location": frozenset({"biometric", "face", "facial", "voice", "fingerprint", "fingerprints",
-                                        "location", "geolocation"}),
-    "indefinite_retention": frozenset({"retain", "retention", "keep", "store", "stored", "period", "long",
-                                       "indefinitely"}),
-    "cross_context_ads": frozenset({"track", "tracking", "cookies", "advertising", "ads", "targeted", "devices",
-                                    "websites"}),
-    "no_deletion_right": frozenset({"delete", "deletion", "erase", "erasure", "remove", "rights", "request",
-                                    "access"}),
+    "ai_model_training": frozenset({"train", "machine", "model", "artificial", "neural", "learn"}),
+    "data_broker_sale": frozenset({"sell", "sold", "sale", "broker", "rent", "monetiz"}),
+    "biometric_or_location": frozenset({"biometric", "facial", "voice", "fingerprint", "geolocat", "location",
+                                        "gps"}),
+    "indefinite_retention": frozenset({"retain", "retent", "indefinite", "store", "storing", "storage", "archiv"}),
+    "cross_context_ads": frozenset({"track", "cookie", "pixel", "beacon", "advertis", "target", "cross"}),
+    "no_deletion_right": frozenset({"delet", "erase", "erasure", "forgotten", "purg"}),
 }
 
 
@@ -74,19 +69,45 @@ def windows(text: str) -> list[str]:
         start += WINDOW_CHARS - WINDOW_OVERLAP
 
 
-def _words(text: str) -> set[str]:
-    return set(re.findall(r"\w+", text.lower()))
+def _shared(text: str, stems: frozenset[str]) -> int:
+    """How many of the stems start at least one word of the text."""
+    words = set(re.findall(r"\w+", text.lower()))
+    return sum(any(w.startswith(s) for w in words) for s in stems)
+
+
+def _pieces(unit: str, heading: str) -> list[str]:
+    """The unit divided at line breaks into pieces of at most CLAUSE_CHARS; each later piece starts
+    with the unit's heading line (if any); a single line too long for a piece is cut."""
+    if len(unit) <= CLAUSE_CHARS:
+        return [unit]
+    lines = unit.split("\n")[1:] if heading else unit.split("\n")
+    pieces: list[str] = []
+    current = heading
+    for line in lines:
+        joined = f"{current}\n{line}" if current else line
+        if len(joined) <= CLAUSE_CHARS:
+            current = joined
+            continue
+        if current != heading:
+            pieces.append(current)
+        current = (f"{heading}\n{line}" if heading else line)[:CLAUSE_CHARS]
+    if current != heading:
+        pieces.append(current)
+    return pieces
 
 
 def candidates(text: str, flag: str) -> list[str]:
-    """Up to MAX_CANDIDATES sections (or paragraphs) that use the flag's words, most shared words first."""
-    units = [s.text for s in sections(text)]
-    if len(units) < 3:
-        units = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    words = FLAG_WORDS[flag]
-    scored = [(len(_words(u) & words), u) for u in units]
+    """Up to MAX_CANDIDATES pieces of sections (or paragraphs) that use the flag's words, most shared
+    words first. Each is at most CLAUSE_CHARS and ranked on exactly the text Jev will read."""
+    secs = sections(text)
+    if len(secs) >= 3:
+        units = [(s.text, f"## {s.heading}" if s.heading else "") for s in secs]
+    else:
+        units = [(p.strip(), "") for p in re.split(r"\n\s*\n", text) if p.strip()]
+    stems = FLAG_WORDS[flag]
+    scored = [(_shared(p, stems), p) for unit, heading in units for p in _pieces(unit, heading)]
     ranked = sorted((s for s in scored if s[0]), key=lambda s: -s[0])  # stable: document order on a tie
-    return [u[:CLAUSE_CHARS] for _, u in ranked[:MAX_CANDIDATES]]
+    return [p for _, p in ranked[:MAX_CANDIDATES]]
 
 
 def _within_budget(items: list[tuple[str, int, str]]) -> list[tuple[str, int, str]]:
@@ -106,10 +127,11 @@ async def grade(gw: Gateway | None, name: str, role: str, text: str) -> list[Fla
     for window in windows(text):
         answers = await judge.red_flags(gw, title, window, battery)
         for flag, p in answers.items():
-            best[flag] = max(best.get(flag, 0.0), p)
+            keep = min if flag in ABSENCE_FLAGS else max  # something is missing only if every window agrees
+            best[flag] = keep(best[flag], p) if flag in best else p
     grades = {flag: FlagGrade(flag=flag, p=best.get(flag, 0.0)) for flag in battery}
 
-    items = [(flag, n, c) for flag in battery if grades[flag].p >= FOUND
+    items = [(flag, n, c) for flag in battery if grades[flag].p >= FOUND and flag not in ABSENCE_FLAGS
              for n, c in enumerate(candidates(text, flag), start=1)]
     items = _within_budget(items)
     state = {f"{flag}__{n}": c for flag, n, c in items}

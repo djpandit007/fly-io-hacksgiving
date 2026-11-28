@@ -77,3 +77,41 @@ async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
     fake_jev(monkeypatch, {}, {})
     grades = await census.grade(None, "Acme", "privacy", DOC)
     assert [g.flag for g in grades] == list(playbooks.battery("privacy_and_ai"))
+
+
+async def test_grade_needs_every_window_to_agree_that_something_is_missing(monkeypatch):
+    fake_jev(monkeypatch, {}, {})
+    monkeypatch.setattr(census, "windows", lambda text: ["first", "second"])
+
+    async def red_flags(gw, title, text, battery):
+        return {k: (0.9 if text == "second" else 0.2) for k in battery}   # the second window holds none of the sections
+
+    monkeypatch.setattr(census.judge, "red_flags", red_flags)
+    grades = {g.flag: g.p for g in await census.grade(None, "Acme", "privacy", DOC)}
+    assert grades["no_deletion_right"] == grades["indefinite_retention"] == 0.2
+    assert grades["ai_model_training"] == 0.9
+
+
+async def test_grade_never_quotes_a_clause_for_something_missing(monkeypatch):
+    asked = []
+    fake_jev(monkeypatch, {"no_deletion_right": 0.9, "ai_model_training": 0.9}, {})
+
+    async def nouls(gw, state, questions):
+        asked.extend(questions)
+        return {k: 0.95 for k in questions}
+
+    monkeypatch.setattr(census.judge, "nouls", nouls)
+    doc = ("## 1. Your rights\nYou can access and correct your personal data.\n"
+           "## 2. AI\nWe train machine-learning models on your content.\n## 3. Contact\nWrite to us at any time.")
+    grades = {g.flag: g for g in await census.grade(None, "Acme", "privacy", doc)}
+    assert grades["no_deletion_right"] == census.FlagGrade(flag="no_deletion_right", p=0.9)
+    assert grades["ai_model_training"].clause.startswith("## 2. AI")
+    assert asked and not any("no_deletion_right" in key for key in asked)
+
+
+def test_a_long_section_is_divided_so_its_later_lines_can_be_found():
+    filler = "\n".join(f"Paragraph {n} is about your account and nothing else." for n in range(60))
+    doc = f"## 1. Account\n{filler}\nAll disputes go to binding arbitration.\n## 2. Fees\nFees are due monthly.\n## 3. Other\nNothing here."
+    [found] = census.candidates(doc, "arbitration")
+    assert found.startswith("## 1. Account\n") and found.endswith("binding arbitration.") and len(found) <= census.CLAUSE_CHARS
+    assert census.candidates("Your plan is renewed each year.", "auto_renews") == ["Your plan is renewed each year."]
