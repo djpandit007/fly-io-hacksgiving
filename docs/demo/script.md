@@ -8,19 +8,24 @@ where to cut a wait. Lines to say are in quotes; read them as written or in your
 
 ## Before recording: the staging checklist
 
+- [ ] **Deploy what is on `main`.** `./scripts/setup_sprite.sh` ships the files of the checkout it is run
+  from, whatever branch that is. Switch that checkout to `main` and pull before each deploy.
 - [ ] **Choose the real change. It must offer an opt-out.** A service you watch (Spotify or YouTube) with a
   material change in the past year whose card shows `✉️ Review & Draft Opt-Out` (the button appears only
   when Jev is at least 70% sure there is a way to opt out). The draft with `✅ Approve & Send` and
   `✖ Cancel` appears only when the opt-out is by email or by a web form on the service's own site; an
   account setting gives instructions instead, and a postal opt-out gives a notice to print, with no
-  Approve button. Open the change once with `🔎 Open a change`, tap `🔍 What changed` and
+  Approve button. Prefer an opt-out by email: the draft then shows the notice itself, as shot 1:10
+  describes. For a web form it shows the form's address and the details it will be filled in with, and no
+  notice text. Open the change once with `🔎 Open a change`, tap `🔍 What changed` and
   `✉️ Review & Draft Opt-Out`, check that the diff and the draft read well, then tap `✖ Cancel`.
 - [ ] **Rehearse the opt-out draft more than once.** Every tap reads the clause again with a chat model,
   so there is a wait and the result can come out differently from the last time, including "I couldn't find
   a clear, verifiable opt-out instruction". If it does, pick another change.
 - [ ] **Link the recording account's email** with `/email <address>` and `/verify <code>`, and make sure the
   account has a name. Without them the opt-out tap asks "To finish your opt-out notice…" instead of
-  drafting.
+  drafting. The draft shows the details it fills in (your name, your email address) on screen, so use ones
+  you are happy to show.
 - [ ] **YouTube's history.** YouTube gets its full history from the Open Terms Archive only if it is first
   watched after the archive name fix is deployed. A service that already has history is not read again.
 - [ ] **Shot two's service is Spotify, and the census holds it.** Watch Spotify from a second account first,
@@ -122,11 +127,14 @@ where to cut a wait. Lines to say are in quotes; read them as written or in your
 ### 1:10 ✉️ Review & Draft Opt-Out
 
 - **Tap:** `✉️ Review & Draft Opt-Out` on the change card.
-- **Appears:** the opt-out notice, addressed to the company, quoting the opt-out instruction its terms
-  give, with the line "Nothing is sent until you tap Approve & Send. This draft expires in 15 minutes."
-  and the buttons `✅ Approve & Send` and `✖ Cancel`.
+- **Appears:** for an opt-out by email, the notice, addressed to the company and quoting the opt-out
+  instruction its terms give, with the line "Nothing is sent until you tap Approve & Send. This draft
+  expires in 15 minutes." and the buttons `✅ Approve & Send` and `✖ Cancel`. (For a web form, the same
+  line and buttons appear under the form's address and the details it will be filled in with, and there
+  is no notice text.)
 - **Say:** "This change has a way out, so it drafts the notice for me, quoting the opt-out its terms
-  give. Nothing goes out unless I approve it. I'll stop here: in this video, nothing is sent."
+  give. Nothing goes out unless I approve it. I'll stop here: in this video, nothing is sent." (For a web
+  form, say "it fills in the company's opt-out form for me" in place of the words about the notice.)
 - **Cut:** the wait between the tap and the draft.
 - **Stop.** Do not tap `✅ Approve & Send`. Cut before any further tap.
 
