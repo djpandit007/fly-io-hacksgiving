@@ -14,21 +14,28 @@ where to cut a wait. Lines to say are in quotes; read them as written or in your
   Then tap `✖ Cancel` on the draft.
 - [ ] **YouTube's history.** YouTube gets its full history from the Open Terms Archive only if it is first
   watched after the archive name fix is deployed. A service that already has history is not read again.
-- [ ] **Shot two's services are already watched** (Spotify, Netflix, Uber, Notion) from a second account,
-  so they arrive instantly. On the recording account, unwatch any of them first so they are new there.
+- [ ] **Shot two's service is Spotify, and the census holds it.** Check with `/radar spotify`. Watch
+  Spotify from a second account first, so its history is read and the reply arrives instantly; on the
+  recording account, unwatch it so it is new there.
 - [ ] **A link that needs the Scout:** a terms page that blocks a plain fetch or renders with JavaScript.
   Send it once off camera to wake the Scout, so the take is the warm one.
 - [ ] **A sample lease** with a clause that is void under the chosen `/jurisdiction`. For `US-CA`, a clause
   where the tenant waives the landlord's duty to make repairs (California Civil Code § 1942.1). Set
   `/jurisdiction US-CA` before recording.
-- [ ] **The census** has been run (`/census run`) and spot-checked: open `/radar` and ten graded services,
-  and check that the chosen change card shows its 📊 line.
+- [ ] **The census.** Run `/census run` before recording, then spot-check ten services with
+  `/radar <service>`. `/census drop <domain>` removes a wrongly graded one; the next run grades it again.
+  Check that the chosen change card shows its 📊 line.
+- [ ] **The 📊 line on an older change.** A change opened before the census had run shows its 📊 line the
+  next time it is opened. No restart is needed.
+- [ ] **The showcase.** After setting `FP_SHOWCASE_SERVICE`, send `/help` as the owner. If the setting
+  matches nothing to show, the help ends with a warning line and the button is hidden for everyone.
+- [ ] **Before sharing the join link.** A member removed with `/remove` can rejoin with the join code while
+  there is room. Every button on a guest's "See a real alert" card is real, including the opt-out, which
+  the app's existing send limits govern.
 - [ ] **Redline kits:** at most five a UTC day. Rehearse with one, record with one, keep spares.
 - [ ] **`/wrapped`** sends its card on the recording account.
 - [ ] **Screen recording** of the Telegram desktop app at a readable size: large font, one chat, the window
   cropped to the conversation. Notifications off.
-
-If watching several at once is not live, shot two sends `/watch spotify` instead (see the shot).
 
 ## The shots
 
@@ -41,24 +48,22 @@ If watching several at once is not live, shot two sends `/watch spotify` instead
   matters, and at the end of the year it writes a dissent."
 - **Cut:** the wait between sending `/wrapped` and the card.
 
-### 0:15 "I use Spotify, Netflix, Uber and Notion"
+### 0:15 /watch spotify
 
-- **Type:** `I use Spotify, Netflix, Uber and Notion`
-- **Appears:** an offer to watch all four. **Tap:** `Yes, watch all`. Each service is watched; for each one
-  in the census it first says what its terms say today; then the past year of material changes comes back,
-  summed up.
-- **Say:** "I tell it what I use, in a sentence. It watches all four, tells me what their terms say today,
-  and sums up the year of changes I agreed to by carrying on. Each service is read and judged once, and
+- **Type:** `/watch spotify`
+- **Appears:** first a line saying what Spotify's terms say today, from the census
+  (`Spotify today: 🔴 … (census, <date>)`); then the past year of material changes, summed up, with the
+  `🔎 Open a change` button under it.
+- **Say:** "I tell it what I use. It tells me what Spotify's terms say today, then reads a year of past
+  versions and sums up the changes I agreed to by carrying on. Each service is read and judged once, and
   every member who watches it shares that work."
-- **Fallback:** if watching several at once is not live, type `/watch spotify` instead and say "I tell it
-  what I use" over the same reply.
-- **Cut:** any wait before the replies land. Hold on the first reply long enough to read one line.
+- **Cut:** any wait before the reply lands. Hold on the first line long enough to read it. The next shot
+  taps `🔎 Open a change` on this reply.
 
 ### 0:40 🔎 Open a change
 
-- **Type:** `/watch <service>` for the chosen service (Spotify or YouTube), if its reply is not already on
-  screen.
-- **Tap:** `🔎 Open a change`. A list of the past year's material changes appears, as buttons with a date
+- **Tap:** `🔎 Open a change` on the reply from shot two. If the chosen change belongs to another service
+  (YouTube), type `/watch youtube` first. A list of the past year's material changes appears, as buttons with a date
   and a heading. **Tap** the chosen one.
 - **Appears:** the full change card: what changed in plain English, who it favours, and the line
   `📊 More severe than …% of comparable … clauses across … public services.`, which may end with
