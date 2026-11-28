@@ -53,3 +53,11 @@ def test_the_owner_is_never_limited(conn):
     member = users.join_member(conn, "join-code", chat_id=2, name="M")
     assert [quota.allowed(conn, owner, "check", 1) for _ in range(3)] == [True, True, True]
     assert [quota.allowed(conn, member, "check", 1) for _ in range(2)] == [True, False]
+
+
+def test_exhausted_only_reads(conn):
+    owner = users.claim_owner(conn, 1, "owner-code", "Owner")
+    member = users.join_member(conn, "join-code", chat_id=2, name="M")
+    assert not quota.exhausted(conn, member, "message", 1) and not quota.exhausted(conn, member, "message", 1)
+    assert quota.allowed(conn, member, "message", 1) and quota.exhausted(conn, member, "message", 1)
+    assert not quota.exhausted(conn, owner, "message", 0)

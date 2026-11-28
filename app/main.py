@@ -35,6 +35,7 @@ from app import (
     mail,
     metrics,
     notify,
+    quota,
     sprite,
     taps,
     users,
@@ -148,9 +149,13 @@ async def _handle_message(app_: FastAPI, payload: dict, task: str) -> None:
         chat_lock: AbstractAsyncContextManager = locks.hold(f"chat:{msg.chat_id}")
         if msg.kind == "tap":
             member = users.active(users.by_chat(st.conn, msg.chat_id))
-            if member is None or not taps.is_slow(msg.data):
-                # Quick taps (a lookup or one write) don't wait behind a long job in the same chat, and
-                # a non-member's tap is answered with the private-bot notice straight away.
+            if (
+                member is None or not taps.is_slow(msg.data)
+                or quota.exhausted(st.conn, member, "message", quota.MESSAGES_PER_DAY)
+            ):
+                # Quick taps (a lookup or one write) don't wait behind a long job in the same chat; a
+                # non-member's tap is answered with the private-bot notice, and a member past the daily
+                # ceiling's with the limit, straight away (bot.handle answers both and runs nothing).
                 chat_lock = nullcontext()
             else:
                 if msg.message_id:

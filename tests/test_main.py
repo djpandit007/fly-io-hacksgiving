@@ -143,3 +143,23 @@ async def test_slow_tap_drops_its_buttons_before_queueing_and_runs_once(tmp_path
     assert watched == ["notion"]
     assert [c[2] for c in tg.called("answer")] == ["On it…", "Already on it."]
     assert len(tg.called("edit")) == 1  # the bot doesn't try to remove them again
+
+
+async def test_slow_tap_past_the_ceiling_gets_the_limit_and_keeps_its_buttons(tmp_path, monkeypatch):
+    from app import bot, main, quota
+
+    watched = []
+
+    async def fake_watch(conn_, cl, tg_, user, arg, reply_to):
+        watched.append(arg)
+
+    monkeypatch.setattr(bot, "_watch", fake_watch)
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 1)
+    app_, _ = _app(tmp_path, 2)
+    tg = app_.state.tg
+    await main._handle_message(app_, _slow_tap(20), "telegram-20")  # the last allowed action still runs
+    assert watched == ["notion"] and [c[2] for c in tg.called("answer")] == ["On it…"]
+    await main._handle_message(app_, _slow_tap(21), "telegram-21")
+    assert watched == ["notion"]
+    assert [c[2] for c in tg.called("answer")] == ["On it…", bot.MESSAGES_LIMIT.format(n=1)]
+    assert len(tg.called("edit")) == 1 and tg.sent == []  # only the first tap's buttons were removed

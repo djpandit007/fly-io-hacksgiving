@@ -120,6 +120,7 @@ def adopt_legacy(conn: sqlite3.Connection, owner_user: User) -> None:
 
 MAX_MEMBERS = 50  # active members, the owner included; an unconfirmed email join holds no seat
 FULL = "This Fine Print bot is full. Ask the person who runs it for a spot."
+MAX_PENDING_JOINS_PER_DAY = 20  # new unconfirmed email joins, each of which emails an unverified address
 
 
 def is_join_code(code: str) -> bool:
@@ -335,6 +336,12 @@ def start_email_only_join(conn: sqlite3.Connection, code: str, address: str, nam
     if user is None:
         if not has_room(conn):
             log.info("email-only join refused: the bot is full")
+            return None
+        started = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE status = 'pending' AND joined_at > ?", (_since(timedelta(days=1)),)
+        ).fetchone()[0]
+        if started >= MAX_PENDING_JOINS_PER_DAY:
+            log.info("email-only join refused: enough unconfirmed joins today")
             return None
         cur = conn.execute(
             "INSERT INTO users (chat_id, email, email_pending, role, name, calendar_token, joined_at, status) "

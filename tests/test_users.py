@@ -92,3 +92,20 @@ def test_unconfirmed_email_joins_hold_no_seat(conn, monkeypatch):
     users.remove(conn, users.by_chat(conn, 2).id)  # a seat frees up: the same correct code still works
     assert users.confirm_email_only(conn, "p0@example.com", codes["p0@example.com"]) == "ok"
     assert users.by_email(conn, "p0@example.com").status == "active"
+
+
+def test_unconfirmed_email_joins_are_bounded_per_day(conn, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    def ago(**delta):
+        return (datetime.now(UTC) - timedelta(**delta)).isoformat(timespec="seconds")
+
+    monkeypatch.setattr(users, "MAX_PENDING_JOINS_PER_DAY", 2)
+    assert users.start_email_only_join(conn, "join-code", "old@example.com")
+    conn.execute("UPDATE users SET joined_at = ? WHERE email_pending = 'old@example.com'", (ago(days=2),))
+    assert users.start_email_only_join(conn, "join-code", "a@example.com")   # the old row no longer counts
+    assert users.start_email_only_join(conn, "join-code", "b@example.com")
+    assert users.start_email_only_join(conn, "join-code", "c@example.com") is None
+    assert users.pending_by_address(conn, "c@example.com") is None
+    conn.execute("UPDATE email_codes SET sent_at = ? WHERE address = 'a@example.com'", (ago(minutes=2),))
+    assert users.start_email_only_join(conn, "join-code", "a@example.com")   # an existing pending row still gets a code

@@ -24,11 +24,15 @@ def _key(name: str, user_id: int) -> str:
     return f"quota:{name}:{user_id}"
 
 
+def _used(conn: sqlite3.Connection, name: str, user_id: int, day: str) -> int:
+    stored_day, _, count = (get_kv(conn, _key(name, user_id)) or "").partition("|")
+    return int(count) if stored_day == day and count.isdigit() else 0
+
+
 def take(conn: sqlite3.Connection, name: str, user_id: int, limit: int, today: date | None = None) -> bool:
     """Use one of the member's `limit` daily `name` actions. False (and nothing used) when none are left."""
     day = (today or datetime.now(UTC).date()).isoformat()
-    stored_day, _, count = (get_kv(conn, _key(name, user_id)) or "").partition("|")
-    used = int(count) if stored_day == day and count.isdigit() else 0
+    used = _used(conn, name, user_id, day)
     if used >= limit:
         return False
     set_kv(conn, _key(name, user_id), f"{day}|{used + 1}")
@@ -38,3 +42,8 @@ def take(conn: sqlite3.Connection, name: str, user_id: int, limit: int, today: d
 def allowed(conn: sqlite3.Connection, user: User, name: str, limit: int) -> bool:
     """Whether `user` may do one more `name` today. The owner always may, and nothing is counted for them."""
     return user.is_owner or take(conn, name, user.id, limit)
+
+
+def exhausted(conn: sqlite3.Connection, user: User, name: str, limit: int) -> bool:
+    """Whether a member who is not the owner has none of today's `name` allowance left. Never writes."""
+    return not user.is_owner and _used(conn, name, user.id, datetime.now(UTC).date().isoformat()) >= limit
