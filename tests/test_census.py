@@ -432,7 +432,7 @@ async def test_terms_found_elsewhere_are_graded_there_but_keyed_by_the_seed(conn
                         "https://acme.test/privacy": "Please log in."})
     summary = await census.run(conn, CL, (Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy"),))
     assert (summary.graded, summary.failed) == (1, ["Acme (privacy)"])
-    assert looked_up == ["Acme"]  # only the terms are looked for elsewhere
+    assert looked_up == ["acme.test"]  # searched by the seed's own domain, and only for the terms
     rows = census.stored(conn, "acme.test")
     assert {(r.role, r.url) for r in rows} == {("terms", "https://www.acme.test/legal/terms")}
 
@@ -472,3 +472,70 @@ async def test_without_pinecone_nothing_is_published_or_withdrawn(conn, monkeypa
     summary = await census.run(conn, SimpleNamespace(**{**vars(CL), "pinecone": None}),
                                (Seed("Acme", "https://acme.test/terms"),))
     assert (summary.graded, summary.published, published) == (1, 0, [])
+
+
+async def test_terms_found_on_another_site_are_never_graded(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+
+    async def elsewhere(query, cl=None, client=None):
+        return "https://acme-legal.test/terms"
+
+    monkeypatch.setattr(census.discover, "find_terms_url", elsewhere)
+    asked = []
+    serve(monkeypatch, {"https://acme.test/terms": "Page not found.", "https://acme-legal.test/terms": TERMS}, asked)
+    summary = await census.run(conn, CL, (Seed("Acme", "https://acme.test/terms"),))
+    assert (summary.graded, summary.failed, published) == (0, ["Acme (terms)"], [])
+    assert asked == ["https://acme.test/terms"]  # the other site's page is never even read
+    assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 0
+
+
+async def test_a_gone_clause_that_cannot_be_withdrawn_keeps_the_old_rows(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    await census.run(conn, CL, (seed,))
+    old = census.stored(conn, "acme.test")
+
+    async def unpublish(gw, rows):
+        return 0
+
+    async def regrade(gw, name, role, text):
+        return [FlagGrade(flag="arbitration", p=0.9)]
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    monkeypatch.setattr(census, "grade", regrade)
+    serve(monkeypatch, TERMS + "Changed.")
+    published.clear()
+    summary = await census.run(conn, CL, (seed,))
+    assert (summary.graded, summary.failed, published) == (0, ["Acme (terms)"], [])
+    assert census.stored(conn, "acme.test") == old
+
+
+async def test_a_gone_clause_is_withdrawn_before_the_save_and_the_publish(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    await census.run(conn, CL, (seed,))
+    order = []
+
+    async def unpublish(gw, rows):
+        order.append(("unpublish", census.graded_sha(conn, "acme.test", "terms")))
+        return len(rows)
+
+    async def publish(gw, name, domain, role, grades):
+        order.append(("publish", census.graded_sha(conn, "acme.test", "terms")))
+        return 1
+
+    async def regrade(gw, name, role, text):
+        return [FlagGrade(flag="arbitration", p=0.9), FlagGrade(flag="auto_renews", p=0.9, clause="r", severity=1.0)]
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    monkeypatch.setattr(census, "publish", publish)
+    monkeypatch.setattr(census, "grade", regrade)
+    serve(monkeypatch, TERMS + "Changed.")
+    summary = await census.run(conn, CL, (seed,))
+    old, new = census.sha(TERMS), census.sha(TERMS + "Changed.")
+    assert (summary.graded, summary.published, summary.failed) == (1, 1, [])
+    assert order == [("unpublish", old), ("publish", new)]  # withdrawn before the save, published after it

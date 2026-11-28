@@ -400,6 +400,9 @@ async def _census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: Use
         listed = min(len(census.SEEDS), census.MAX_SERVICES)
         await tg.send(chat, f"Census started: {listed} services. I'll report as it goes.")
     elif sub == "drop" and rest and " " not in rest:
+        if census_task is not None and not census_task.done():
+            await tg.send(chat, "A census run is going. Drop it when the run has finished.")
+            return
         await _census_drop(conn, cl, tg, chat, rest)
     else:
         await tg.send(chat, esc(CENSUS_USAGE))

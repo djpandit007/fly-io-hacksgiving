@@ -1185,3 +1185,21 @@ async def test_census_usage_is_escaped(conn, tg):
     for wrong in ("/census sweep", "/census drop", "/census run now"):
         await say(conn, tg, 1, wrong)
         assert tg.to(1)[-1] == "Usage: /census, /census run, or /census drop &lt;domain&gt;."
+
+
+async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+    release = asyncio.Event()
+
+    async def slow_run(conn_, cl_, seeds, notify=None):
+        await release.wait()
+        return census.RunSummary()
+
+    monkeypatch.setattr(census, "run", slow_run)
+    await say(conn, tg, 1, "/census run")
+    await say(conn, tg, 1, "/census drop spotify.com")
+    assert tg.to(1)[-1] == "A census run is going. Drop it when the run has finished."
+    assert census.status(conn).services == 1
+    release.set()
+    await bot.census_task

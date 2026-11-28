@@ -405,14 +405,17 @@ async def _readable(cl: Clients, role: str, url: str) -> str | None:
 
 
 async def _locate(cl: Clients, seed: Seed, role: str, url: str) -> tuple[str, str] | None:
-    """The URL and text to grade: the seed's own page, or for the terms, the page a search finds instead."""
+    """The URL and text to grade: the seed's own page, or for the terms, the page a search of the seed's
+    own domain finds instead. A page on any other site is never read, so it is never graded under the
+    seed's name."""
     text = await _readable(cl, role, url)
     if text is not None:
         return url, text
     if role != "terms":
         return None
-    found = await discover.find_terms_url(seed.name, cl)
-    if not found or found == url:
+    domain = site(seed.terms)
+    found = await discover.find_terms_url(domain, cl)
+    if not found or found == url or site(found) != domain:
         return None
     text = await _readable(cl, role, found)
     return (found, text) if text is not None else None
@@ -425,7 +428,8 @@ def _located(rows: list[CensusRow]) -> list[CensusRow]:
 async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str, url: str,
                     summary: RunSummary) -> None:
     """Read, check, grade, store and publish one document. Its rows stay under the seed's own key even
-    when its text came from another address."""
+    when its text came from another page of the seed's site. A clause that is gone is withdrawn before
+    the new grades are saved; if it can't be, nothing is saved, so the next run tries again."""
     found = await _locate(cl, seed, role, url)
     if found is None:
         summary.failed.append(f"{seed.name} ({role})")
@@ -436,16 +440,17 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
         summary.unchanged += 1
         return
     grades = await grade(cl.ai, seed.name, role, text)
-    before = _located(stored(conn, domain, role))
+    if cl.pinecone is not None:
+        now = {g.flag for g in grades if g.clause is not None and g.severity is not None}
+        gone = [r for r in _located(stored(conn, domain, role)) if r.flag not in now]
+        if gone and await unpublish(cl.pinecone, gone) < len(gone):
+            log.warning("census could not withdraw every %s clause that is gone", role)
+            summary.failed.append(f"{seed.name} ({role})")
+            return
     save(conn, seed, role, url, digest, grades)
     summary.graded += 1
-    if cl.pinecone is None:
-        return
-    summary.published += await publish(cl.pinecone, seed.name, domain, role, grades)
-    now = {g.flag for g in grades if g.clause is not None and g.severity is not None}
-    gone = [r for r in before if r.flag not in now]
-    if gone and await unpublish(cl.pinecone, gone) < len(gone):
-        log.warning("census could not withdraw every %s clause that is gone", role)
+    if cl.pinecone is not None:
+        summary.published += await publish(cl.pinecone, seed.name, domain, role, grades)
 
 
 async def run(conn: sqlite3.Connection, cl: Clients, seeds: Sequence[Seed], *,
