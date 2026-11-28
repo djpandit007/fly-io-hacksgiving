@@ -68,3 +68,12 @@ def test_legacy_calendar_token_maps_to_owner(conn, monkeypatch):
     monkeypatch.setattr(users, "settings", settings.model_copy(update={"calendar_token": settings.calendar_token.__class__("legacy")}))
     assert users.by_calendar_token(conn, "legacy").id == owner.id
     assert users.by_calendar_token(conn, "unknown") is None
+
+
+def test_a_full_bot_takes_no_new_members_but_keeps_the_old(conn, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 2)
+    first = users.join_member(conn, "join-code", chat_id=1, name="A")
+    assert users.join_member(conn, "join-code", chat_id=2, name="B") and not users.has_room(conn)
+    assert users.join_member(conn, "join-code", chat_id=3, name="C") is None
+    assert users.join_member(conn, "join-code", chat_id=1, name="A").id == first.id
+    assert users.start_email_only_join(conn, "join-code", "late@example.com") is None

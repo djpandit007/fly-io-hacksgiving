@@ -1,10 +1,13 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 import respx
 
-from app import agent, bot, db, ledger, users
+from app import agent, bot, db, ledger, quota, users
+from app.outgoing import Outgoing
 from app.telegram import Incoming
 
 
@@ -1054,3 +1057,69 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
 
 def test_services_on_country_code_and_shared_hosts_get_their_own_name():
     assert [bot._name_for(h) for h in ("www.amazon.co.uk", "acme.netlify.app", "www.youtube.com")] == ["Amazon", "Acme", "Youtube"]
+
+
+def onboarding(monkeypatch, conn):
+    """/watch <name> finds https://<name>.test/terms and 'onboards' it by storing one version."""
+    async def find(query, cl=None, client=None):
+        return f"https://{query}.test/terms"
+
+    async def subscribe(conn_, cl_, user, name, url, on_stage=None):
+        svc = watch(conn, user, name, url)
+        conn.execute("INSERT OR IGNORE INTO snapshots (service_id, taken_at, origin, sha, text) VALUES (?, ?, 'live', ?, 't')",
+                     (svc.id, db.now(), name))
+        return svc, []
+
+    monkeypatch.setattr(bot, "find_terms_url", find)
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+
+
+async def test_new_services_are_limited_but_watched_ones_stay_instant(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "NEW_SERVICES_PER_DAY", 1)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 3, "/start join-code")
+    await say(conn, tg, 2, "/watch alpha")
+    await say(conn, tg, 2, "/watch beta")
+    assert tg.to(2)[-1] == ("That's today's limit of 1 new services on this shared bot. Services someone already watches "
+                            "are still instant. The limit resets at midnight UTC.")
+    await say(conn, tg, 3, "/watch alpha")      # already onboarded: not counted
+    await say(conn, tg, 3, "/watch gamma")      # so this is member 3's first new one
+    assert sorted(s.name for s in agent.services_for(conn, users.by_chat(conn, 3).id)) == ["Alpha", "Gamma"]
+    for name in ("delta", "epsilon"):            # the owner is not limited
+        await say(conn, tg, 1, f"/watch {name}")
+    assert len(agent.services_for(conn, users.owner(conn).id)) == 2
+
+
+async def test_checks_and_questions_are_limited_per_day(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "CHECKS_PER_DAY", 1)
+    monkeypatch.setattr(quota, "QUESTIONS_PER_DAY", 1)
+    checked, asked = [], []
+
+    async def check_url(cl, url, on_stage=None, *, conn=None, user=None):
+        checked.append(url)
+        return Outgoing(text="card")
+
+    async def answer(conn_, cl_, user, question, on_stage=None):
+        asked.append(question)
+        return SimpleNamespace(outcome="answered", html="answer", service=None)
+
+    monkeypatch.setattr(agent, "check_url", check_url)
+    monkeypatch.setattr(bot.ask, "answer", answer)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    for _ in range(2):
+        await say(conn, tg, 2, "https://acme.test/terms")
+    assert len(checked) == 1 and tg.to(2)[-1] == "That's today's limit of 1 documents and links on this shared bot. It resets at midnight UTC."
+    for _ in range(2):
+        await say(conn, tg, 2, "/ask can they raise my price?")
+    assert len(asked) == 1 and tg.to(2)[-1] == "That's today's limit of 1 questions on this shared bot. It resets at midnight UTC."
+
+
+async def test_a_full_bot_says_so_to_a_newcomer(conn, tg, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 2)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 3, "/start join-code")
+    assert tg.to(3) == ["This Fine Print bot is full. Ask the person who runs it for a spot."] and users.by_chat(conn, 3) is None

@@ -1,4 +1,5 @@
-"""Per-member daily quotas for the heavy worker actions (redline kits, Scout crawls of a member's link).
+"""Per-member daily quotas: the heavy worker actions (redline kits, Scout crawls of a member's link), and
+what each member other than the owner may spend on providers in a day on a shared bot.
 
 One kv row per member and action, holding today's date and count, so it resets itself each UTC day and
 never grows. The Gateway runs one event loop, and `take` doesn't await, so a check and its increment
@@ -9,10 +10,13 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, date, datetime
 
-from app.db import get_kv, set_kv
+from app.db import User, get_kv, set_kv
 
 REDLINE_KITS_PER_DAY = 5   # each kit is two model passes and a document build on the Advocate
 SCOUT_CHECKS_PER_DAY = 10  # one-off link checks that fall back to a Scout browser crawl
+NEW_SERVICES_PER_DAY = 5   # watches that have to read a service no one watches yet
+CHECKS_PER_DAY = 15        # documents and links sent for a check
+QUESTIONS_PER_DAY = 30     # /ask questions
 
 
 def _key(name: str, user_id: int) -> str:
@@ -28,3 +32,8 @@ def take(conn: sqlite3.Connection, name: str, user_id: int, limit: int, today: d
         return False
     set_kv(conn, _key(name, user_id), f"{day}|{used + 1}")
     return True
+
+
+def allowed(conn: sqlite3.Connection, user: User, name: str, limit: int) -> bool:
+    """Whether `user` may do one more `name` today. The owner always may, and nothing is counted for them."""
+    return user.is_owner or take(conn, name, user.id, limit)

@@ -46,3 +46,10 @@ async def test_a_member_over_the_scout_allowance_gets_no_crawl(conn, monkeypatch
         except RuntimeError:
             pass
     assert len(crawls) == 1
+
+
+def test_the_owner_is_never_limited(conn):
+    owner = users.claim_owner(conn, 1, "owner-code", "Owner")
+    member = users.join_member(conn, "join-code", chat_id=2, name="M")
+    assert [quota.allowed(conn, owner, "check", 1) for _ in range(3)] == [True, True, True]
+    assert [quota.allowed(conn, member, "check", 1) for _ in range(2)] == [True, False]

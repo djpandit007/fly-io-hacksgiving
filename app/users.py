@@ -118,11 +118,26 @@ def adopt_legacy(conn: sqlite3.Connection, owner_user: User) -> None:
 
 # --- Members -------------------------------------------------------------------------------------
 
+MAX_MEMBERS = 50  # active and pending members together, the owner included
+
+
+def is_join_code(code: str) -> bool:
+    return _matches(code, settings.join_code.get_secret_value())
+
+
+def has_room(conn: sqlite3.Connection) -> bool:
+    """Whether someone new may join."""
+    taken = conn.execute("SELECT COUNT(*) FROM users WHERE status IN ('active', 'pending')").fetchone()[0]
+    return taken < MAX_MEMBERS
+
+
 def join_member(
     conn: sqlite3.Connection, code: str, *, chat_id: int | None = None, email: str | None = None, name: str = ""
 ) -> User | None:
-    """Join with the join code by chat, or by (already trusted) email address. Idempotent."""
-    if not _matches(code, settings.join_code.get_secret_value()):
+    """Join with the join code by chat, or by (already trusted) email address. Idempotent.
+
+    None when the code is wrong, or when the member is new and the bot is full."""
+    if not is_join_code(code):
         return None
     if chat_id is None and not email:
         raise ValueError("a member needs a chat or an email address")
@@ -132,6 +147,9 @@ def join_member(
         if existing.status != "active":
             conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (existing.id,))
         return by_id(conn, existing.id)
+    if not has_room(conn):
+        log.info("join refused: the bot is full")
+        return None
     cur = conn.execute(
         "INSERT INTO users (chat_id, email, role, name, calendar_token, joined_at) VALUES (?, ?, 'member', ?, ?, ?)",
         (chat_id, email, name, _new_token(), now()),
@@ -301,14 +319,18 @@ def pending_by_address(conn: sqlite3.Connection, address: str) -> User | None:
 def start_email_only_join(conn: sqlite3.Connection, code: str, address: str, name: str = "") -> str | None:
     """Join-code email from an unknown address: create a *pending* member and return a confirmation code
     to send to that address. The member becomes active only when a reply carries the code, which a
-    spoofer of the From address never sees. None if the join code is wrong; raises RateLimited."""
-    if not _matches(code, settings.join_code.get_secret_value()):
+    spoofer of the From address never sees. None if the join code is wrong or the bot is full; raises
+    RateLimited."""
+    if not is_join_code(code):
         return None
     address = address.strip().lower()
     if not EMAIL.match(address) or by_email(conn, address):
         return None
     user = pending_by_address(conn, address)
     if user is None:
+        if not has_room(conn):
+            log.info("email-only join refused: the bot is full")
+            return None
         cur = conn.execute(
             "INSERT INTO users (chat_id, email, email_pending, role, name, calendar_token, joined_at, status) "
             "VALUES (NULL, NULL, ?, 'member', ?, ?, ?, 'pending')",

@@ -213,6 +213,12 @@ def find_service(conn: sqlite3.Connection, url: str) -> Service | None:
     return None
 
 
+def is_onboarded(conn: sqlite3.Connection, url: str) -> bool:
+    """Whether this terms URL is a service already read at least once, so watching it costs nothing new."""
+    svc = find_service(conn, url)
+    return svc is not None and _has_history(conn, svc.id)
+
+
 def add_service(conn: sqlite3.Connection, name: str, url: str) -> Service:
     """The shared service for this terms URL, created if new.
 

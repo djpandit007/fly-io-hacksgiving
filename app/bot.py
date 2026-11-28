@@ -23,6 +23,7 @@ from app import (
     metrics,
     playbooks,
     progress,
+    quota,
     taps,
     users,
 )
@@ -111,6 +112,13 @@ Documents, links and questions you send are read by AI providers on the operator
 only the deadlines I extract and your watchlist. I give information, not legal advice."""
 
 PRIVATE = "This is a private Fine Print bot: {hint}."
+FULL = "This Fine Print bot is full. Ask the person who runs it for a spot."
+NEW_SERVICES_LIMIT = (
+    "That's today's limit of {n} new services on this shared bot. Services someone already watches are still "
+    "instant. The limit resets at midnight UTC."
+)
+CHECKS_LIMIT = "That's today's limit of {n} documents and links on this shared bot. It resets at midnight UTC."
+QUESTIONS_LIMIT = "That's today's limit of {n} questions on this shared bot. It resets at midnight UTC."
 
 ASK_USAGE = (
     "Ask me about the terms you watch, for example: /ask can Spotify raise my price?\n"
@@ -202,6 +210,9 @@ async def _start(conn: sqlite3.Connection, tg: Telegram, msg: Incoming, arg: str
         await tg.send(msg.chat_id, WELCOME.format(name=esc(msg.name or "there"), forward=forward))
         await _send_help(tg, member)
         return member
+    if users.is_join_code(arg) and not users.has_room(conn):
+        await tg.send(msg.chat_id, FULL)
+        return None
     hint = "ask the operator for a join link, or for a join code to send after /start"
     await tg.send(msg.chat_id, PRIVATE.format(hint=hint))
     return None
@@ -212,12 +223,18 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
     if not arg:
         await _ask_which_service(tg, chat)
         return
+    given = arg if arg.startswith("http") else None
+    if given and not _may_add(conn, user, given):  # refused before anything is read
+        await tg.send(chat, NEW_SERVICES_LIMIT.format(n=quota.NEW_SERVICES_PER_DAY), reply_to=reply_to)
+        return
     async with progress.working(tg, chat, reply_to) as w:
         w.stage("Finding the terms page…")
-        url = arg if arg.startswith("http") else await find_terms_url(arg.strip("/ "), cl)
+        url = given or await find_terms_url(arg.strip("/ "), cl)
         buttons = None
         if not url:
             messages = [f"I couldn't find a terms page for {esc(arg)}. Send the full URL instead."]
+        elif not given and not _may_add(conn, user, url):  # a name: known only once its page is found
+            messages = [NEW_SERVICES_LIMIT.format(n=quota.NEW_SERVICES_PER_DAY)]
         else:
             name = _name_for(urlparse(url).hostname or arg)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
@@ -232,6 +249,11 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
                 first = as_outgoing(messages[0])
                 messages[0] = first.model_copy(update={"text": f"{watching}\n\n{first.text}"})
     await _reply(conn, tg, chat, messages, reply_to, buttons)
+
+
+def _may_add(conn: sqlite3.Connection, user: User, url: str) -> bool:
+    """Whether `user` may watch `url`: free when someone already watches it, else one of today's new services."""
+    return agent.is_onboarded(conn, url) or quota.allowed(conn, user, "new_service", quota.NEW_SERVICES_PER_DAY)
 
 
 async def _reply(
@@ -263,6 +285,9 @@ async def _ask(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User, 
     chat = user.chat_id
     if not question:
         await tg.send(chat, ASK_USAGE)
+        return "ok"
+    if not quota.allowed(conn, user, "question", quota.QUESTIONS_PER_DAY):
+        await tg.send(chat, QUESTIONS_LIMIT.format(n=quota.QUESTIONS_PER_DAY), reply_to=reply_to)
         return "ok"
     async with progress.working(tg, chat, reply_to) as w:
         result = await ask.answer(conn, cl, user, question, on_stage=w.stage)
@@ -626,6 +651,9 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
     outcome = "ok"
 
     try:
+        if used in ("check:file", "check:url") and not quota.allowed(conn, user, "check", quota.CHECKS_PER_DAY):
+            await tg.send(chat, CHECKS_LIMIT.format(n=quota.CHECKS_PER_DAY), reply_to=msg.message_id)
+            return
         if msg.file_id:
             async with progress.working(tg, chat, msg.message_id) as w:
                 w.stage("Downloading…")
