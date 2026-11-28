@@ -50,6 +50,7 @@ MEMBER_MENU = [
     ("wrapped", "Your year in accepted terms"),
     ("jurisdiction", "Where you live, for local consumer-law notes"),
     ("redline", "Redline kit for the next contract you send"),
+    ("radar", "What popular services' terms say today"),
     ("help", "What I can do"),
 ]
 EMAIL_MENU = [("email", "Link your email"), ("verify", "Confirm your email code")]
@@ -96,6 +97,7 @@ HELP = """<b>Fine Print</b> watches the fine print you've agreed to.
 /wrapped — your year in accepted terms
 /jurisdiction <i>region</i> — where you live (US-CA, US-NY, US-OTHER, EU, UK, IN or an Indian state such as IN-MH), for local consumer-law notes
 /redline — then send a lease, job offer or client contract for a tracked-changes redline kit
+/radar — what popular services' terms say today; /radar <i>service</i> for one of them
 {email}
 Send a link or a file (PDF, screenshot, photo) to check it <b>before you agree</b>.
 <i>Information, not legal advice.</i>"""
@@ -408,6 +410,21 @@ async def _census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: Use
         await tg.send(chat, esc(CENSUS_USAGE))
 
 
+RADAR_ECHO_CHARS = 60  # how much of a typed service name is named back
+
+
+async def _radar(conn: sqlite3.Connection, tg: Telegram, chat: int, arg: str) -> None:
+    """`/radar`: the census's shares; `/radar <service>`: one service's standing flags."""
+    if not arg:
+        out = census.radar(conn)
+    elif (card := census.service_card(conn, arg)) is not None:
+        out = card
+    else:
+        typed = arg[:RADAR_ECHO_CHARS]
+        out = Outgoing(text=f"{esc(typed[:1].upper() + typed[1:])} isn't in the census. /radar shows what is.")
+    await tg.send(chat, out.text, buttons=out.buttons or None)
+
+
 VERIFY_REPLIES = {
     "ok": "✅ Linked {email}. Forward terms emails, receipts and contracts to {inbox} and I'll reply here and by email.",
     "wrong": "That code isn't right. Check the email and try /verify again.",
@@ -654,6 +671,12 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
             await t.swap(None)
             await tg.send(user.chat_id, "Which tone should the redline and the negotiation email take?",
                           buttons=advocate.tone_buttons(ref))
+        case taps.Tap("rf", flag):
+            if not any(s.flag == flag for s in census.shares(conn)):
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            await tg.send(user.chat_id, census.flag_card(conn, flag))
         case taps.Tap("rt", ref, tone):
             await t.answer("On it…")
             await t.drop_buttons()
@@ -742,6 +765,8 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
             await _verify(conn, tg, user, arg)
         elif cmd == "/jurisdiction":
             await _jurisdiction(conn, tg, user, arg)
+        elif cmd == "/radar":
+            await _radar(conn, tg, chat, arg)
         elif cmd == "/redline":
             advocate.arm_redline(user)
             await tg.send(chat, advocate.REDLINE_ARMED)

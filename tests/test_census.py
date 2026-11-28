@@ -557,3 +557,102 @@ async def test_a_document_whose_clauses_were_not_all_published_is_not_saved(conn
     stub_grading(monkeypatch)  # Pinecone is back
     second = await census.run(conn, CL, (seed,))
     assert (second.graded, second.unchanged, second.published, second.failed) == (1, 0, 1, [])
+
+
+# --- /radar ----------------------------------------------------------------------------------------
+
+def test_radar_lists_shares_with_a_button_each(conn):
+    assert census.radar(conn).text == "The census hasn't been run yet." and census.radar(conn).buttons == []
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2), ("Gamma", 2.0), ("Delta", None)):
+        put(conn, name, severity, renews=0.9 if name == "Acme" else 0.1)
+    out = census.radar(conn)
+    assert out.text.splitlines() == [
+        "📡 <b>Fine Print census</b> · 4 services, graded 29 Nov 2026",
+        "What their terms and privacy policies say today:",
+        "• Binding arbitration: 75%",
+        "• Auto-renews: 25%",
+        "Tap a flag for the harshest and gentlest. /radar spotify shows one service.",
+    ]
+    assert out.buttons == [[("Binding arbitration", "v1:rf:arbitration"), ("Auto-renews", "v1:rf:auto_renews")]]
+
+
+def test_radar_puts_two_buttons_to_a_row_and_an_odd_one_alone(conn):
+    seed = Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64,
+                [FlagGrade(flag=f, p=0.9) for f in ("arbitration", "auto_renews", "data_sharing")], at=AT)
+    assert [len(row) for row in census.radar(conn).buttons] == [2, 1]
+
+
+def test_flag_card_ranks_and_escapes_names(conn):
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2)):
+        put(conn, name, severity)
+    seed = Seed("A<b>&C", "https://odd.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0)], at=AT)
+    lines = census.flag_card(conn, "arbitration").splitlines()
+    assert lines[0] == "<b>Binding arbitration</b> · 3 of 3 services"
+    assert lines[1] == "Harshest: Acme (Major 2.8), A&lt;b&gt;&amp;C (Worth knowing 2.0), Beta (Minor 1.2)"
+    assert census.flag_card(conn, "auto_renews").splitlines()[1] == "No clause was located precisely enough to rank."
+
+
+def test_flag_card_has_its_gentlest_line_and_says_it_is_not_advice(conn):
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2)):
+        put(conn, name, severity)
+    assert census.flag_card(conn, "arbitration").splitlines()[2:] == [
+        "Gentlest: Beta (Minor 1.2), Acme (Major 2.8)",
+        ("<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. "
+         "Information, not legal advice.</i>"),
+    ]
+
+
+def test_service_card_by_name_or_domain(conn):
+    put(conn, "Acme", 2.8)
+    card = census.service_card(conn, "ACME")
+    assert card.text.splitlines()[:2] == ["<b>Acme</b> · census of 29 Nov 2026", "🔴 Binding arbitration — Major (2.8/3)"]
+    assert "<b>Binding arbitration</b>: “Acme arbitrates.”" in card.text and card.text.endswith("<i>Information, not legal advice.</i>")
+    assert card.buttons == [[("👀 Watch Acme", "v1:w:acme.test")]]
+    assert census.service_card(conn, "https://www.acme.test/terms").text == card.text
+    assert census.service_card(conn, "nobody") is None
+
+
+def test_service_card_with_no_flags_or_an_unscored_one(conn):
+    put(conn, "Mild")
+    assert census.service_card(conn, "mild.test").text.splitlines() == [
+        "<b>Mild</b> · census of 29 Nov 2026", "🟢 None of the red flags I check for.",
+        "<i>Information, not legal advice.</i>",
+    ]
+    seed = Seed("Keeper", "https://keeper.test/terms", "https://keeper.test/privacy")
+    census.save(conn, seed, "privacy", seed.privacy, "s" * 64, [FlagGrade(flag="indefinite_retention", p=0.9)], at=AT)
+    lines = census.service_card(conn, "keeper").text.splitlines()
+    assert lines[1] == "🔴 Keeps data indefinitely — not scored" and "<blockquote" not in "\n".join(lines)
+
+
+def test_service_card_escapes_the_name_and_the_clause(conn):
+    seed = Seed("A<b>&C", "https://odd.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64,
+                [FlagGrade(flag="arbitration", p=0.9, clause="Disputes <b>go</b> to A&B.", severity=2.0)], at=AT)
+    card = census.service_card(conn, "a<b>&c")
+    assert card.text.startswith("<b>A&lt;b&gt;&amp;C</b> · census of")
+    assert "<b>Binding arbitration</b>: “Disputes &lt;b&gt;go&lt;/b&gt; to A&amp;B.”" in card.text
+    assert card.buttons == [[("👀 Watch A<b>&C", "v1:w:odd.test")]]  # button labels are plain text
+
+
+def test_service_card_cuts_a_long_clause_at_a_word(conn):
+    clause = "word " * 100
+    seed = Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64,
+                [FlagGrade(flag="arbitration", p=0.9, clause=clause, severity=2.0)], at=AT)
+    quoted = census.service_card(conn, "acme").text.split("“")[1].split("”")[0]
+    assert len(quoted) <= 300 and quoted.endswith("word…")
+
+
+def test_service_card_leaves_out_later_clauses_to_fit_one_message(conn):
+    flags = list(playbooks.battery("consumer_tos"))
+    seed = Seed("Acme", "https://acme.test/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64,
+                [FlagGrade(flag=f, p=0.9, clause="&" * 400, severity=2.0) for f in flags], at=AT)
+    text = census.service_card(conn, "acme").text
+    assert len(text) <= census.MESSAGE_CHARS
+    assert sum(line.startswith("🔴 ") for line in text.splitlines()) == len(flags)  # the flag list is never cut
+    quoted = text.count("“")
+    assert 1 <= quoted < len(flags)
+    assert text.count("<blockquote expandable>") == text.count("</blockquote>") == 1

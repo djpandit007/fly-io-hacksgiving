@@ -410,7 +410,7 @@ async def test_menus_match_the_counted_commands():
     menu = {f"/{c}" for c, _ in bot.MEMBER_MENU + bot.EMAIL_MENU + bot.OWNER_MENU}
     assert bot.COMMANDS == menu | {"/start"}
     assert bot.COMMANDS == {"/start", "/help", "/watch", "/list", "/deadlines", "/email", "/verify", "/wrapped",
-                            "/members", "/remove", "/stats", "/ask", "/jurisdiction", "/redline", "/census"}
+                            "/members", "/remove", "/stats", "/ask", "/jurisdiction", "/redline", "/census", "/radar"}
 
 
 async def test_setup_failure_does_not_raise(conn):
@@ -1219,3 +1219,49 @@ async def test_a_cancelled_census_run_sends_nothing(conn, tg, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await bot.census_task
     assert len(tg.to(1)) == sent
+
+
+# --- /radar ----------------------------------------------------------------------------------------
+
+async def test_radar_before_any_census_says_so(conn, tg):
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 2, "/radar")
+    assert tg.last(2)["text"] == "The census hasn't been run yet." and not tg.last(2)["buttons"]
+
+
+async def test_a_members_flag_tap_sends_the_flag_card(conn, tg):
+    from tests.test_census import put
+
+    await say(conn, tg, 2, "/start join-code")
+    for name, severity in (("Acme", 2.8), ("Beta", 1.2)):
+        put(conn, name, severity)
+    await say(conn, tg, 2, "/radar")
+    assert ("Binding arbitration", "v1:rf:arbitration") in tg.last(2)["buttons"][0]
+    await tap(conn, tg, 2, "v1:rf:arbitration")
+    assert tg.to(2)[-1] == census.flag_card(conn, "arbitration")
+    assert tg.to(2)[-1].startswith("<b>Binding arbitration</b> · 2 of 2 services")
+    assert len(tg.called("answer")) == 1
+
+
+async def test_a_tap_for_a_flag_the_census_never_graded_is_stale(conn, tg):
+    from tests.test_census import put
+
+    await say(conn, tg, 2, "/start join-code")
+    put(conn, "Acme", 2.8)
+    before = len(tg.sent)
+    await tap(conn, tg, 2, "v1:rf:content_licence")
+    assert answers(tg) == [bot.STALE_TAP] and len(tg.sent) == before
+
+
+async def test_radar_for_one_service_or_one_not_in_the_census(conn, tg):
+    from tests.test_census import put
+
+    await say(conn, tg, 2, "/start join-code")
+    put(conn, "Acme", 2.8)
+    await say(conn, tg, 2, "/radar acme")
+    assert tg.last(2)["text"] == census.service_card(conn, "acme").text
+    assert tg.last(2)["buttons"] == [[("👀 Watch Acme", "v1:w:acme.test")]]
+    await say(conn, tg, 2, "/radar nobody")
+    assert tg.to(2)[-1] == "Nobody isn't in the census. /radar shows what is."
+    await say(conn, tg, 2, "/radar a<b>&c")
+    assert tg.to(2)[-1] == "A&lt;b&gt;&amp;c isn't in the census. /radar shows what is."

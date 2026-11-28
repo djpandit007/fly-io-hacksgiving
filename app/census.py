@@ -17,11 +17,23 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
-from app import agent, benchmark, census_seed, db, discover, judge, memory, playbooks
+from app import (
+    agent,
+    benchmark,
+    census_seed,
+    db,
+    discover,
+    judge,
+    memory,
+    playbooks,
+    taps,
+)
 from app.agent import Clients
 from app.census_seed import Seed
 from app.db import DOC_ROLE_LABELS, CensusRow
 from app.gateway import Gateway
+from app.outgoing import Outgoing
+from app.telegram import MAX_LEN, Buttons, esc
 from app.watch import sections, sha
 
 log = logging.getLogger(__name__)
@@ -329,6 +341,107 @@ def standing_line(conn: sqlite3.Connection, domain: str) -> str | None:
     flags = [FLAG_LABELS.get(r.flag, r.flag) for r in standing(conn, domain) if r.role == "terms"]
     said = " · ".join(f"🔴 {label}" for label in flags) if flags else "🟢 none of the red flags I check for"
     return f"{said} (census, {datetime.fromisoformat(row['graded_at']):%d %b})"
+
+
+# --- What members see: /radar ----------------------------------------------------------------------
+
+QUOTE_CHARS = 300  # a clause quoted on a service card
+QUOTE_WORD_SLACK = 60  # a cut moves back to a space at most this far
+MESSAGE_CHARS = MAX_LEN  # one message: Telegram.send splits anything longer
+NOT_RUN = "The census hasn't been run yet."
+NOT_ADVICE = "<i>Information, not legal advice.</i>"
+
+
+def label(flag: str) -> str:
+    """A flag's label with its first letter capitalised (the rest kept: "AI" stays "AI")."""
+    text = FLAG_LABELS.get(flag, flag)
+    return text[:1].upper() + text[1:]
+
+
+def radar(conn: sqlite3.Connection) -> Outgoing:
+    """What share of the census has each flag, with a button per flag for its ranking."""
+    st = status(conn)
+    if st.graded_at is None:
+        return Outgoing(text=NOT_RUN)
+    found = [s for s in shares(conn) if s.pct > 0]
+    lines = [f"📡 <b>Fine Print census</b> · {st.services} services, graded {st.graded_at:%d %b %Y}",
+             "What their terms and privacy policies say today:",
+             *(f"• {esc(label(s.flag))}: {s.pct}%" for s in found),
+             "Tap a flag for the harshest and gentlest. /radar spotify shows one service."]
+    flat = [(label(s.flag), taps.build("rf", s.flag)) for s in found]
+    return Outgoing(text="\n".join(lines), buttons=[flat[i:i + 2] for i in range(0, len(flat), 2)])
+
+
+def _ranking(rows: list[CensusRow]) -> str:
+    return ", ".join(f"{esc(r.name)} ({judge.severity_label(r.severity)} {r.severity:.1f})" for r in rows)
+
+
+def flag_card(conn: sqlite3.Connection, flag: str) -> str:
+    """How many services have a flag, and the harshest and gentlest located, scored clauses of it."""
+    share = next((s for s in shares(conn) if s.flag == flag), Share(flag=flag, found=0, of=0))
+    harshest, gentlest = ranked(conn, flag)
+    lines = [f"<b>{esc(label(flag))}</b> · {share.found} of {share.of} services"]
+    if harshest:
+        lines += [f"Harshest: {_ranking(harshest)}", f"Gentlest: {_ranking(gentlest)}"]
+    else:
+        lines.append("No clause was located precisely enough to rank.")
+    lines.append("<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. "
+                 "Information, not legal advice.</i>")
+    return "\n".join(lines)
+
+
+def _quote(clause: str) -> str:
+    """A clause on one line, cut to QUOTE_CHARS (at a nearby space when there is one), then escaped."""
+    text = " ".join(clause.split())
+    if len(text) > QUOTE_CHARS:
+        cut = text[:QUOTE_CHARS - 1]
+        space = cut.rfind(" ")
+        text = (cut[:space] if space >= len(cut) - QUOTE_WORD_SLACK else cut).rstrip() + "…"
+    return esc(text)
+
+
+def _matching_domain(conn: sqlite3.Connection, query: str) -> str | None:
+    """The census domain whose name equals the query ignoring case (the first by domain), or whose domain
+    is the query's site."""
+    query = query.strip()
+    named = conn.execute("SELECT DISTINCT domain, name FROM census ORDER BY domain").fetchall()
+    for row in named:
+        if row["name"].casefold() == query.casefold():
+            return row["domain"]
+    domain = site(query) if query else ""
+    return domain if any(row["domain"] == domain for row in named) else None
+
+
+def service_card(conn: sqlite3.Connection, query: str) -> Outgoing | None:
+    """One service's standing flags with the clauses behind them, or None when it is not in the census."""
+    domain = _matching_domain(conn, query)
+    if domain is None:
+        return None
+    rows = stored(conn, domain)
+    name = rows[0].name
+    graded = max(r.graded_at for r in rows)
+    found = standing(conn, domain)
+    head = [f"<b>{esc(name)}</b> · census of {graded:%d %b %Y}"]
+    for r in found:
+        scored = f"{judge.severity_label(r.severity)} ({r.severity:.1f}/3)" if r.severity is not None else "not scored"
+        head.append(f"🔴 {esc(label(r.flag))} — {scored}")
+    if not found:
+        head.append("🟢 None of the red flags I check for.")
+    quotes = [f"<b>{esc(label(r.flag))}</b>: “{_quote(r.clause)}”" for r in found if r.clause]
+
+    def card(quoted: list[str]) -> str:
+        block = (["<blockquote expandable><b>What the documents say</b>\n" + "\n".join(quoted) + "</blockquote>"]
+                 if quoted else [])
+        return "\n".join([*head, *block, NOT_ADVICE])
+
+    while quotes and len(card(quotes)) > MESSAGE_CHARS:
+        quotes.pop()
+    buttons: Buttons = []
+    try:
+        buttons = [[(f"👀 Watch {name}", taps.build("w", domain))]]
+    except ValueError:  # a domain the watch tap can't carry gets no button
+        pass
+    return Outgoing(text=card(quotes), buttons=buttons)
 
 
 # --- Publishing to the clause memory ---------------------------------------------------------------
