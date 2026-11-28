@@ -90,7 +90,7 @@ def test_how_checked_leaves_out_what_does_not_apply(conn):
     assert not any(line.startswith("Compared with") for line in lines) and "• Large change: only part of it was judged." in lines
     conn.execute("UPDATE changes SET material = NULL, category = NULL WHERE id = ?", (change.id,))
     [unjudged] = db.rows(db.Change, conn.execute("SELECT * FROM changes"))
-    assert inspector.how_checked(conn, unjudged, svc).splitlines()[-1] == "This change was not judged: no judge was configured."
+    assert inspector.how_checked(conn, unjudged, svc).splitlines()[-1] == "This change was not judged: Jev gave no answer for it."
 
 
 def test_diff_message_escapes_the_heading(conn):

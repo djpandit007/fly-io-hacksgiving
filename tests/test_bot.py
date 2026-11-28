@@ -1,6 +1,7 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -366,12 +367,79 @@ async def test_a_watcher_opens_a_past_change_and_its_list_and_a_stranger_gets_no
     cl = SimpleNamespace(pinecone=None, ai=None, swarm=None)
     await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
     assert tg.to(a.chat_id)[-1].startswith("<b>Acme</b> changed") and answers(tg)[-1] == "Opening…"
+    day = datetime.now(UTC) - timedelta(days=2)  # inside the list's 365-day window
+    conn.execute("UPDATE changes SET effective_at = ? WHERE id = ?", (day.isoformat(), change.id))
     await tap(conn, tg, a.chat_id, f"v1:cl:{svc.id}")
-    assert tg.last(a.chat_id)["text"] == inspector.change_list(conn, a, svc.id).text
+    listing = tg.last(a.chat_id)
+    assert listing["text"] == "<b>Acme</b>: 1 material change in the past year. Tap one to open it."
+    assert listing["buttons"][0][0] == (f"{day:%d %b} · 3. Arbitration", f"v1:co:{change.id}")
     before = len(tg.sent)
     await tap(conn, tg, b.chat_id, f"v1:co:{change.id}", cl=cl)
     await tap(conn, tg, b.chat_id, f"v1:cl:{svc.id}")
     assert len(tg.sent) == before and answers(tg)[-2:] == [bot.STALE_TAP] * 2
+
+
+async def test_a_failed_open_after_opening_tells_the_member_in_the_chat(conn, tg, monkeypatch):
+    async def broken(conn_, cl, user, change_id):
+        raise RuntimeError("secret provider detail")
+
+    monkeypatch.setattr(inspector, "full_card", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}")
+    assert answers(tg) == ["Opening…"]
+    assert tg.to(a.chat_id) == ["Something went wrong. Please try again."]
+
+
+async def test_a_quick_tap_failing_before_it_answers_gets_only_the_callback_answer(conn, tg, monkeypatch):
+    def broken(conn_, user, change_id):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(inspector, "watched_change", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert answers(tg) == ["Something went wrong. Please try again."] and tg.to(a.chat_id) == []
+
+
+async def test_a_failed_slow_tap_arriving_answered_keeps_its_chat_message(conn, tg, monkeypatch):
+    async def broken(conn_, cl, tg_, user, arg, reply_to):
+        raise RuntimeError("discovery down")
+
+    monkeypatch.setattr(bot, "_watch", broken)
+    await say(conn, tg, 2, "/start join-code")
+    before = len(tg.to(2))
+    # main.py answers a slow tap ("On it…") and queues it without its callback id.
+    await bot.handle(conn, None, tg, Incoming(kind="tap", chat_id=2, data="v1:w:notion", callback_id=None))
+    assert tg.to(2)[before:] == ["Something went wrong: discovery down"] and answers(tg) == []
+
+
+async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import benchmark, judge, memory
+
+    calls = []
+
+    async def embed(gw, text, kind, **kw):
+        calls.append("embed")
+        return [0.1, 0.2]
+
+    async def clause_severity(ai, texts):
+        calls.append("severity")
+        return [2.0]
+
+    async def benchmark_clause(gw, text, category, severity, **kw):
+        calls.append("benchmark")  # no peers found: the card goes out without a benchmark
+
+    monkeypatch.setattr(memory, "embed", embed)
+    monkeypatch.setattr(judge, "clause_severity", clause_severity)
+    monkeypatch.setattr(benchmark, "benchmark_clause", benchmark_clause)
+    a, _b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    assert [t.startswith("<b>Acme</b> changed") for t in tg.to(a.chat_id)] == [True, True]
 
 
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):

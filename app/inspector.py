@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 from app import agent, judge, taps
 from app.agent import Clients
+from app.benchmark import Benchmark
 from app.config import settings
 from app.db import Change, Service, Snapshot, User, one
 from app.outgoing import Outgoing
@@ -25,6 +26,10 @@ DIFF_LEGEND = "<i><s>Struck through</s> was removed; <b>bold</b> was added.</i>"
 FAVOURS = {"company": "the company", "consumer": "you", "neutral": "neither side"}
 LIST_CHANGES = 10      # past changes offered as buttons, newest first
 LABEL_CHARS = 40       # a change button's label, at most
+# A reopened change's embedding and peer benchmark, by change id: both come from the change alone (never
+# the member), so a second tap on the same change makes no embedding, clause-severity or benchmark call.
+CARD_VECTORS: dict[int, list[float]] = {}
+CARD_BENCHMARKS: dict[int, Benchmark | None] = {}
 
 
 def watched_change(conn: sqlite3.Connection, user: User, change_id: int) -> tuple[Change, Service] | None:
@@ -93,7 +98,7 @@ def how_checked(conn: sqlite3.Connection, change: Change, svc: Service) -> str:
         lines.append(f"Compared with the version of {_utc(prev.taken_at):%d %b %Y}.")
     # Only what Jev was asked and answered: each line needs its own stored value, never a default.
     if change.material is None:
-        lines.append("This change was not judged: no judge was configured.")
+        lines.append("This change was not judged: Jev gave no answer for it.")  # none configured, or it failed
         return "\n".join(lines)
     lines += ["Jev's answers (TypeSafe's decision model):", f"• Would you want to know? {_sure(change.material)}"]
     if change.category is not None:
@@ -125,7 +130,7 @@ async def full_card(conn: sqlite3.Connection, cl: Clients, user: User, change_id
     if found is None:
         return None
     change, svc = found
-    return agent.alert(await agent.report_for(conn, cl, change, svc, user, {}, {}), svc)
+    return agent.alert(await agent.report_for(conn, cl, change, svc, user, CARD_VECTORS, CARD_BENCHMARKS), svc)
 
 
 def _label(change: Change) -> str:

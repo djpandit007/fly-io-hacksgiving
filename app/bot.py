@@ -403,6 +403,7 @@ async def _jurisdiction(conn: sqlite3.Connection, tg: Telegram, user: User, arg:
 
 PRIVATE_TAP = "This is a private Fine Print bot. Ask the operator for a join link."
 STALE_TAP = "That button no longer works."
+TAP_FAILED = "Something went wrong. Please try again."
 
 
 class _Tap:
@@ -411,11 +412,13 @@ class _Tap:
     def __init__(self, tg: Telegram, msg: Incoming) -> None:
         self.tg, self.msg = tg, msg
         self.answered = msg.callback_id is None  # a slow tap is answered before it queues
+        self.answered_here = False  # this handler answered it (a slow tap's early answer is not counted)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         if self.answered:
             return
         self.answered = True
+        self.answered_here = True
         try:
             await self.tg.answer_callback(self.msg.callback_id or "", text, alert)
         except Exception as exc:  # noqa: BLE001 — an expired callback must not fail the tap's work
@@ -479,9 +482,15 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         log.error("handling tap failed: %s", redact(f"{type(exc).__name__}: {exc}"))
-        await t.answer("Something went wrong. Please try again.")
+        answered_before = t.answered_here  # its toast ("Opening…") is gone, and promised more
+        await t.answer(TAP_FAILED)
         if tap and tap.action in taps.SLOW:  # its "On it…" toast is gone; say so in the chat
             await tg.send(msg.chat_id, f"Something went wrong: {esc(redact(str(exc))[:300])}")
+        elif answered_before:
+            try:
+                await tg.send(msg.chat_id, TAP_FAILED)
+            except Exception as send_exc:  # noqa: BLE001 — the failure is logged above either way
+                log.info("telling the member a tap failed failed: %s", type(send_exc).__name__)
     finally:
         await t.answer()
         if user is not None:
