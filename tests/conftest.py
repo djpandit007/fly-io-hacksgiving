@@ -41,6 +41,17 @@ def _fresh_overview_cache():
 
 
 @pytest.fixture(autouse=True)
+def _no_census_run():
+    """Each test starts and ends with no census run going; the bot keeps the running task module-wide."""
+    from app import bot
+
+    bot.census_task = None
+    yield
+    left, bot.census_task = bot.census_task, None
+    assert left is None or left.done(), "a test left a census run going: await or cancel bot.census_task"
+
+
+@pytest.fixture(autouse=True)
 def _fresh_card_caches():
     """A reopened change's embedding and benchmark are cached per process; each test starts without them."""
     from app import inspector

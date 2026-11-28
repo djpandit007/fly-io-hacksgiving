@@ -73,6 +73,19 @@ DISPUTES = f"## 3. Disputes\nAll disputes will be resolved by binding individual
 NOTICE_MARK = "WOMBAT-ACCT-8842"  # what A types as their account username: goes into the notice body only
 NOTICE_SENTENCE = "Please treat this message as my formal notice"
 
+# Twelve census clauses on arbitration from twelve services, gentlest first: the cohort the change is benchmarked on.
+CENSUS_NAMES = ["AT&T", *(f"Census {i}" for i in range(1, 12))]
+CENSUS_MATCHES = [{"id": f"census-c{i}.test-terms-arbitration", "score": 0.9 - i / 100, "metadata": {
+    "service": name, "site": f"c{i}.test", "category": "arbitration", "severity": i * 0.25, "scale": "clause",
+    "public": True}} for i, name in enumerate(CENSUS_NAMES)]
+
+
+def pinecone_query(request):
+    """Benchmark queries for arbitration get the census cohort; every other query finds nothing."""
+    wanted = json.loads(request.content).get("filter", {})
+    found = CENSUS_MATCHES if wanted.get("category") == "arbitration" and wanted.get("scale") == "clause" else []
+    return httpx.Response(200, json={"matches": found})
+
 
 class Telegram(FakeTelegram):
     """tests/test_advocate.py's fake Telegram, plus file downloads."""
@@ -159,7 +172,7 @@ def mock_providers(jev: Jev) -> dict[str, respx.Route]:
         "jev": respx.post(JEV).mock(side_effect=jev),
         "chat": respx.post(CHAT).mock(side_effect=writer),
         "embed": respx.post(EMBED).mock(return_value=httpx.Response(200, json={"data": [{"values": [0.1] * 1024}]})),
-        "query": respx.post(QUERY).mock(return_value=httpx.Response(200, json={"matches": []})),
+        "query": respx.post(QUERY).mock(side_effect=pinecone_query),
         "upsert": respx.post(UPSERT).mock(return_value=httpx.Response(200, json={"upsertedCount": 1})),
         "parse": respx.post(f"{LLAMA}/api/v2/parse/upload").mock(
             return_value=httpx.Response(200, json={"id": "pj-1", "status": "PENDING"})),
@@ -329,6 +342,7 @@ async def test_end_to_end_smoke(conn, pages, monkeypatch):
     assert result.changes == 1 and result.contradictions == 0
     [alert] = [m for m in tg.to(A_CHAT) if any(d.startswith("v1:oc:") for _, d in buttons_of(m))]
     assert alert["text"].startswith("<b>Smokeco</b> changed <i>3. Disputes</i>")
+    assert "📊 More severe than" in alert["text"] and "Gentler: AT&amp;T, Census 1, Census 2." in alert["text"]
     change_id = int(tapped(alert, "v1:oc:").split(":")[2])
     assert len(tg.to(B_CHAT)) == b_seen
     assert [label for label, _ in alert["buttons"][0]] == ["🔍 What changed", "🔬 How I checked"]

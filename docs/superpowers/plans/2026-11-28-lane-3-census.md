@@ -17,7 +17,7 @@
 - Every Jev call goes through the existing OpenCode gateway (`cl.ai`), exactly as the rest of the app does. The census never calls a chat model, and no task adds a provider or a connector.
 - The census never writes to `services`, `snapshots` or `changes`, and never uses the Scout.
 - `app/agent.py` must not import `app/census.py` (the census imports the agent).
-- `services.domain` holds a host, not a registrable domain. Match a service to the census with `census.site(svc.terms_url)`, never with a SQL join on `domain`.
+- `services.domain` holds a host, not a registrable domain. Match a watched service to the census with `census.own_site(conn, svc.terms_url)` (Task 3), never with a SQL join on `domain`, and never by the registrable domain alone: a page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms and is never shown its grades.
 - A census row's `domain` is the registrable domain of the seed's **terms** URL, for both of its documents.
 - Nothing is published to Pinecone for a document that failed its sanity check.
 
@@ -91,17 +91,17 @@ git commit -m "List the popular services the census grades"
 **Interfaces:**
 - Consumes: `judge.red_flags`, `judge.nouls`, `judge.clause_severity`, `playbooks.battery`, `watch.sections`.
 - Produces:
-  - Constants: `FOUND = 0.7`, `ROLE_DOMAIN = {"terms": "consumer_tos", "privacy": "privacy_and_ai"}`, `WINDOW_CHARS = judge.MAX_DOCUMENT_CHARS`, `WINDOW_OVERLAP = 5_000`, `MAX_CANDIDATES = 3`, `CLAUSE_CHARS = 2_000`, `STATE_BUDGET_CHARS = 60_000`, and `FLAG_WORDS: dict[str, frozenset[str]]` with an entry for every flag of both batteries.
+  - Constants: `FOUND = 0.7`, `ROLE_DOMAIN = {"terms": "consumer_tos", "privacy": "privacy_and_ai"}`, `WINDOW_CHARS = judge.MAX_DOCUMENT_CHARS`, `WINDOW_OVERLAP = 5_000`, `MAX_CANDIDATES = 3`, `CLAUSE_CHARS = 2_000`, `STATE_BUDGET_CHARS = 60_000`, `ABSENCE_FLAGS = frozenset({"indefinite_retention", "no_deletion_right"})` (the flags that ask whether something is missing), and `FLAG_WORDS: dict[str, frozenset[str]]` with an entry for every flag of both batteries. A word of the text matches a list word when it starts with it, so the lists hold stems (`arbitrat`, `renew`, `cancel`) and leave out words found in most sections of any terms.
   - `census.FlagGrade(BaseModel)`: `flag: str`, `p: float`, `clause: str | None = None`, `severity: float | None = None`, `has_opt_out: bool = False`.
   - `census.windows(text: str) -> list[str]`: `[text]` when it fits in `WINDOW_CHARS`; otherwise slices of `WINDOW_CHARS` starting every `WINDOW_CHARS - WINDOW_OVERLAP` characters until the end is covered.
-  - `census.candidates(text: str, flag: str) -> list[str]`: up to `MAX_CANDIDATES` units of the text that share at least one word with `FLAG_WORDS[flag]`, most shared words first (document order on a tie), each cut to `CLAUSE_CHARS`. A unit is a `watch.sections` section rendered with its `.text`; when the text has fewer than three sections, units are its paragraphs (split on blank lines).
+  - `census.candidates(text: str, flag: str) -> list[str]`: up to `MAX_CANDIDATES` units of the text that share at least one word with `FLAG_WORDS[flag]`, most shared words first (document order on a tie). A unit is a `watch.sections` section rendered with its `.text`; when the text has fewer than three sections, units are its paragraphs (split on blank lines). A unit longer than `CLAUSE_CHARS` is divided at line breaks into consecutive pieces of at most `CLAUSE_CHARS`, each later piece of a section starting with that section's heading line; a single line longer than that is cut. So no candidate is longer than `CLAUSE_CHARS`, and each is ranked on exactly the text Jev will read.
   - `async census.grade(gw: Gateway | None, name: str, role: str, text: str) -> list[FlagGrade]`: one grade per flag of `playbooks.battery(ROLE_DOMAIN[role])`, in battery order.
 
 How `grade` works:
 
-1. For each window, `judge.red_flags(gw, title, window, battery)` with title `"{name} ({DOC_ROLE_LABELS[role]})"`; keep the highest answer per flag.
-2. For each flag with `p >= FOUND`, take its candidates. In **one** `judge.nouls(gw, state, questions)` call: `state` maps `"{flag}__{n}"` (n from 1) to the candidate text; for each there are two questions, keyed `"{flag}__{n}"` ("Does `{flag}__{n}` state this? " followed by the battery's question for the flag) and `"opt__{flag}__{n}"` ("Does `{flag}__{n}` give the reader a way to opt out of it, reject it or object to it?"). If the candidate texts total more than `STATE_BUDGET_CHARS`, drop every third candidate, then every second.
-3. A flag's clause is its candidate with the highest answer, if that answer is at least `FOUND`; `has_opt_out` is whether that candidate's `opt__` answer is at least `FOUND`. With no such candidate the flag stays found with `clause=None`.
+1. For each window, `judge.red_flags(gw, title, window, battery)` with title `"{name} ({DOC_ROLE_LABELS[role]})"`; keep the highest answer per flag, except for the flags in `ABSENCE_FLAGS`, which keep the lowest: a window that does not hold the relevant section looks as if the right were missing.
+2. For each flag with `p >= FOUND` that is not in `ABSENCE_FLAGS`, take its candidates. In **one** `judge.nouls(gw, state, questions)` call: `state` maps `"{flag}__{n}"` (n from 1) to the candidate text; for each there are two questions, keyed `"{flag}__{n}"` ("Does `{flag}__{n}` state this? " followed by the battery's question for the flag) and `"opt__{flag}__{n}"` ("Does `{flag}__{n}` give the reader a way to opt out of it, reject it or object to it?"). If the candidate texts total more than `STATE_BUDGET_CHARS`, drop every third candidate, then every second.
+3. A flag's clause is its candidate with the highest answer, if that answer is at least `FOUND`; `has_opt_out` is whether that candidate's `opt__` answer is at least `FOUND`. With no such candidate the flag stays found with `clause=None`. A flag in `ABSENCE_FLAGS` is never located, because an absence has no clause to quote: it stays found with `clause=None` and counts in shares only.
 4. One `judge.clause_severity(gw, clauses)` call scores the located clauses.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_census.py`
@@ -186,6 +186,44 @@ async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
     fake_jev(monkeypatch, {}, {})
     grades = await census.grade(None, "Acme", "privacy", DOC)
     assert [g.flag for g in grades] == list(playbooks.battery("privacy_and_ai"))
+
+
+async def test_grade_needs_every_window_to_agree_that_something_is_missing(monkeypatch):
+    fake_jev(monkeypatch, {}, {})
+    monkeypatch.setattr(census, "windows", lambda text: ["first", "second"])
+
+    async def red_flags(gw, title, text, battery):
+        return {k: (0.9 if text == "second" else 0.2) for k in battery}   # the second window holds none of the sections
+
+    monkeypatch.setattr(census.judge, "red_flags", red_flags)
+    grades = {g.flag: g.p for g in await census.grade(None, "Acme", "privacy", DOC)}
+    assert grades["no_deletion_right"] == grades["indefinite_retention"] == 0.2
+    assert grades["ai_model_training"] == 0.9
+
+
+async def test_grade_never_quotes_a_clause_for_something_missing(monkeypatch):
+    asked = []
+    fake_jev(monkeypatch, {"no_deletion_right": 0.9, "ai_model_training": 0.9}, {})
+
+    async def nouls(gw, state, questions):
+        asked.extend(questions)
+        return {k: 0.95 for k in questions}
+
+    monkeypatch.setattr(census.judge, "nouls", nouls)
+    doc = ("## 1. Your rights\nYou can access and correct your personal data.\n"
+           "## 2. AI\nWe train machine-learning models on your content.\n## 3. Contact\nWrite to us at any time.")
+    grades = {g.flag: g for g in await census.grade(None, "Acme", "privacy", doc)}
+    assert grades["no_deletion_right"] == census.FlagGrade(flag="no_deletion_right", p=0.9)
+    assert grades["ai_model_training"].clause.startswith("## 2. AI")
+    assert asked and not any("no_deletion_right" in key for key in asked)
+
+
+def test_a_long_section_is_divided_so_its_later_lines_can_be_found():
+    filler = "\n".join(f"Paragraph {n} is about your account and nothing else." for n in range(60))
+    doc = f"## 1. Account\n{filler}\nAll disputes go to binding arbitration.\n## 2. Fees\nFees are due monthly.\n## 3. Other\nNothing here."
+    [found] = census.candidates(doc, "arbitration")
+    assert found.startswith("## 1. Account\n") and found.endswith("binding arbitration.") and len(found) <= census.CLAUSE_CHARS
+    assert census.candidates("Your plan is renewed each year.", "auto_renews") == ["Your plan is renewed each year."]
 ```
 
 - [ ] **Step 2: Run and see them fail**
@@ -193,7 +231,7 @@ async def test_grade_uses_the_privacy_battery_for_a_privacy_policy(monkeypatch):
 Run: `uv run pytest -q tests/test_census.py`
 Expected: FAIL (`ImportError: cannot import name 'census' from 'app'`).
 
-- [ ] **Step 3: Implement `app/census.py`** as specified. `FLAG_WORDS` holds six to ten lower-case words per flag (for example `arbitration`: arbitration, arbitrate, arbitrator, class, waive, waiver, dispute, disputes).
+- [ ] **Step 3: Implement `app/census.py`** as specified. `FLAG_WORDS` holds four to ten lower-case stems per flag (for example `arbitration`: arbitrat, waive, dispute, class).
 
 - [ ] **Step 4: Run the whole suite**
 
@@ -216,18 +254,19 @@ git commit -m "Grade a document's standing clauses with Jev alone"
 - Test: `tests/test_census.py`
 
 **Interfaces:**
-- Consumes: `db.CensusRow`, `census_seed.Seed`, `discover.registrable_domain`.
+- Consumes: `db.CensusRow`, `census_seed.Seed`, `discover.registrable_domain`, `discover.is_user_content`.
 - Produces:
   - `census.FLAG_LABELS: dict[str, str]`, exactly: `auto_renews: "auto-renews"`, `arbitration: "binding arbitration"`, `data_sharing: "shares or sells your data"`, `unilateral_changes: "can change the terms without asking"`, `content_licence: "broad licence to your content"`, `hard_to_cancel: "hard to cancel"`, `ai_model_training: "can train AI on your data"`, `data_broker_sale: "sells data to brokers"`, `biometric_or_location: "collects biometrics or location"`, `indefinite_retention: "keeps data indefinitely"`, `cross_context_ads: "tracks you across sites"`, `no_deletion_right: "no right to deletion"`.
   - `census.site(url_or_host: str) -> str`: the registrable domain of a URL or a bare host.
-  - `census.save(conn, seed: Seed, role: str, url: str, sha: str, grades: list[FlagGrade], at: datetime | None = None) -> None`: in one transaction, replaces every row for `(site(seed.terms), role)`.
+  - `census.own_site(conn, url: str) -> str | None`: the census domain a watched page belongs to, or `None`. It is `site(url)` when the census has rows for that domain, the page's host (ignoring a leading `www.`) is the host of one of that domain's graded documents (so `aws.amazon.com` is not matched by terms graded on `www.amazon.com`), and the page is the service's own: either `discover.is_user_content(url)` is false, or the page is a graded page itself (the same host ignoring a leading `www.`, and the same path ignoring a trailing slash, as a `url` stored for that domain). A page anyone can publish on a census service's platform (a Google Doc, a file in a GitHub repository, a Box share) is not that service's terms, and is never shown its grades.
+  - `census.save(conn, seed: Seed, role: str, url: str, sha: str, grades: list[FlagGrade], at: datetime | None = None) -> None`: in one transaction, replaces every row for `(site(seed.terms), role)`. It refuses an empty list of grades with a `ValueError`, so a grading that returned nothing cannot erase what is stored.
   - `census.graded_sha(conn, domain: str, role: str) -> str | None`.
   - `census.drop(conn, domain: str) -> list[CensusRow]`: deletes that domain's rows and returns them.
   - `census.Status(BaseModel)`: `services: int`, `documents: int`, `graded_at: datetime | None`; `census.status(conn) -> Status` (`graded_at` is the newest).
   - `census.Share(BaseModel)`: `flag: str`, `found: int`, `of: int`, and a property `pct -> int` (`round(100 * found / of)`); `census.shares(conn) -> list[Share]`: one per flag that has rows, counting rows with `p >= FOUND` over all rows of that flag, highest percentage first, then flag name.
   - `census.ranked(conn, flag: str, n: int = 5) -> tuple[list[CensusRow], list[CensusRow]]`: among rows of that flag with `p >= FOUND` and both `clause` and `severity` set: the `n` most severe (most severe first), and the `n` least severe (least severe first), by `severity` then `name`.
   - `census.standing(conn, domain: str) -> list[CensusRow]`: that domain's rows with `p >= FOUND`, terms before privacy, each in battery order.
-  - `census.standing_line(conn, domain: str) -> str | None`: `None` when the domain has no rows; otherwise the found **terms** flags as `🔴 {label}` joined with ` · `, or `🟢 none of the red flags I check for` when there are none, followed by ` (census, {graded_at:%d %b})`.
+  - `census.standing_line(conn, domain: str) -> str | None`: `None` when the domain has no **terms** rows (a service whose terms could not be read is never called clean, even if its privacy policy was graded); otherwise the found **terms** flags as `🔴 {label}` joined with ` · `, or `🟢 none of the red flags I check for` when there are none, followed by ` (census, {graded_at:%d %b})`.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_census.py` (add `from datetime import UTC, datetime`, `from app.census import FlagGrade`, `from app.census_seed import Seed`)
 
@@ -247,6 +286,18 @@ def put(conn, name, arbitration=None, renews=0.1, role="terms"):
 def test_site_is_the_registrable_domain():
     assert census.site("https://policies.google.com/terms") == "google.com"
     assert census.site("www.bbc.co.uk") == "bbc.co.uk"
+
+
+def test_a_page_anyone_can_publish_is_not_the_services_own(conn):
+    google = Seed("Google", "https://policies.google.com/terms")
+    box = Seed("Box", "https://www.box.com/legal/termsofservice")
+    for seed in (google, box):
+        census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9)], at=AT)
+    assert census.own_site(conn, "https://policies.google.com/terms?hl=en") == "google.com"
+    assert census.own_site(conn, "https://docs.google.com/document/d/abc/edit") is None     # anyone's Google Doc
+    assert census.own_site(conn, "https://www.box.com/legal/termsofservice/") == "box.com"  # the graded page itself
+    assert census.own_site(conn, "https://app.box.com/s/abc123") is None                    # anyone's shared file
+    assert census.own_site(conn, "https://unknown.test/terms") is None                      # not in the census
 
 
 def test_saving_replaces_a_documents_rows_and_shares_add_up(conn):
@@ -284,7 +335,7 @@ def test_drop_returns_what_it_removed(conn):
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `uv run pytest -q tests/test_census.py -k "site or saving or ranked or standing or drop"`
+Run: `uv run pytest -q tests/test_census.py -k "site or publish or saving or ranked or standing or drop"`
 Expected: FAIL (`AttributeError: module 'app.census' has no attribute 'save'`).
 
 - [ ] **Step 3: Implement** the functions above in `app/census.py`.
@@ -313,11 +364,11 @@ git commit -m "Store the census and read shares, rankings and a service's standi
 - Produces:
   - `memory.ClauseMetadata.site: str = ""`; `memory.remember(..., site: str = "", public: bool = True)` (both keyword-only, both stored in the vector's metadata).
   - `benchmark.TOP_K = 200`.
-  - `benchmark.Benchmark.gentler: list[str]` **replaces** `comparable_services`: up to three services of the cohort whose severity is strictly below this clause's, gentlest first. `Benchmark.line(category)` appends ` Gentler: A, B, C.` when the list is not empty.
+  - `benchmark.Benchmark.gentler: list[str]` **replaces** `comparable_services`: up to three **census** services of the cohort whose severity is strictly below this clause's, gentlest first. Only a match with a non-empty `site` can be named: a service some member watches is counted in the cohort but never named, because its name is whatever that member's watch was called and naming it would show one member what another watches. `Benchmark.line(category)` appends ` Gentler: A, B, C.` when the list is not empty.
   - `benchmark.from_matches(matches, severity, exclude_service=None, exclude_site=None)` and `benchmark.benchmark_clause(gw, text, category, severity, exclude_service=None, *, exclude_site=None, vector=None)`: a match is left out when its `service` equals `exclude_service` or its non-empty `site` equals `exclude_site`.
   - `agent._change_benchmark` passes `exclude_site=discover.registrable_domain(<host of svc.terms_url>)`.
   - `census.vector_id(domain, role, flag) -> str`: `f"census-{domain}-{role}-{flag}"`.
-  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted.
+  - `async census.publish(gw: Gateway, name: str, domain: str, role: str, grades: list[FlagGrade]) -> int`: for each grade with a clause, a severity and a `playbooks.FLAG_CATEGORY` entry, one `memory.remember` with id `vector_id(...)`, `service=name`, `heading=FLAG_LABELS[flag]`, the clause, that category, `domain=ROLE_DOMAIN[role]`, `severity`, `scale=benchmark.SCALE`, `has_opt_out`, `site=domain`. Returns how many were upserted. It tries every clause: one that fails is logged by exception type and skipped. `memory.similar` (the "wording you already accepted" lines) leaves out census clauses, which are matches with a non-empty `site`, and asks Pinecone for enough extra matches (`top_k + 3 + 24`) that a watched service's census clauses cannot crowd its own precedents out.
   - `async census.unpublish(gw: Gateway, rows: list[CensusRow]) -> int`: the same upsert for each located row with `public=False`, so benchmarks' `public: true` filter leaves it out.
 
 - [ ] **Step 1: Write the failing tests**
@@ -409,12 +460,12 @@ git commit -m "Publish census clauses and name gentler services in the benchmark
 - Consumes: `grade` (Task 2), `save`, `graded_sha`, `drop`, `status` (Task 3), `publish`, `unpublish` (Task 4), `agent.page_text`, `discover.find_terms_url`, `watch.sha`, `sprite.stay_awake`.
 - Produces:
   - `census.MAX_SERVICES = 100`, `CONCURRENCY = 4`, `PROGRESS_EVERY = 10`, `MIN_PAGE_CHARS = 2_000`.
-  - `census.looks_like(role: str, text: str) -> bool`: at least `MIN_PAGE_CHARS` characters, and the word `privacy` (for `privacy`) or `terms` or `agreement` (for `terms`) at least three times, ignoring case.
+  - `census.looks_like(role: str, text: str) -> bool`: at least `MIN_PAGE_CHARS` characters, and the word `privacy` (for `privacy`) or `terms` or `agreement` (for `terms`) at least three times, ignoring case, and at least `MIN_PROSE_CHARS = 2_000` characters sitting in lines of `PROSE_LINE_CHARS = 120` characters or more: a page of links, a sign-in wall or a script shell has headings and short lines but no body of prose.
   - `async census.read_page(cl, url: str) -> str`: `agent.page_text(cl, url, may_scout=lambda: False)`.
   - `census.RunSummary(BaseModel)`: `graded: int = 0`, `unchanged: int = 0`, `failed: list[str] = []`, `published: int = 0`.
   - `async census.run(conn, cl, seeds: Sequence[Seed], *, notify: Callable[[str], Awaitable[None]] | None = None) -> RunSummary`.
 
-How `run` works: take the first `MAX_SERVICES` seeds. At most `CONCURRENCY` services at a time, for each of a service's documents (terms, then privacy when the seed has one): read it with `read_page`. If reading raises or the text does not pass `looks_like`, and the role is `terms`, try `discover.find_terms_url(seed.name, cl)` once and read that instead. If there is still no text that looks right, add `"{name} ({role})"` to `failed` and move on. If `graded_sha` equals the text's `sha`, count it `unchanged`. Otherwise `grade(cl.ai, …)`, `save`, and, when `cl.pinecone` is set, `publish`. Any exception for one document adds it to `failed` and never stops the run. After every `PROGRESS_EVERY` services, `await notify(f"Census: {done} of {total} services done…")`.
+How `run` works: take the first `MAX_SERVICES` seeds. At most `CONCURRENCY` services at a time, for each of a service's documents (terms, then privacy when the seed has one): read it with `read_page`. If reading raises or the text does not pass `looks_like`, and the role is `terms`, try `discover.find_terms_url(site(seed.terms), cl)` once, and read what it finds only if that address is on the seed's own domain (`site(found) == site(seed.terms)`): a page found on any other domain is never graded under this service's name. If there is still no text that looks right, add `"{name} ({role})"` to `failed` and move on. If `graded_sha` equals the text's `sha`, count it `unchanged`. Otherwise `grade(cl.ai, …)`. When `cl.pinecone` is set, first `unpublish` the document's stored rows that had a clause and whose flag has none in the new grades: a clause that is no longer there must stop counting in benchmarks. If any of them could not be withdrawn, the document is failed and nothing is saved, so the next run tries again. Then, when `cl.pinecone` is set: `save` the new grades with an empty hash first, so that every clause about to be published has a stored row (a later run or a drop can then always withdraw it) while the document still counts as not done; then `publish`. If it published fewer clauses than the grades that should be published (those with a clause, a severity and a category), the document is failed and keeps its empty hash, so the next run grades it again. Only when everything was published is the document saved with its real hash. Without Pinecone it is saved with its real hash at once. Any exception for one document adds it to `failed` and never stops the run. After every `PROGRESS_EVERY` services, `await notify(f"Census: {done} of {total} services done…")`.
 
 Owner commands and exact replies:
 
@@ -422,11 +473,13 @@ Owner commands and exact replies:
 |---|---|
 | `/census`, nothing graded | `Census: 82 services listed, none graded yet. Send /census run to start.` |
 | `/census`, graded | `Census: 82 services listed, 61 graded (118 documents), last graded 29 Nov 2026.` |
-| `/census run` | `Census started: 82 services. I'll report as it goes.` then progress lines, then `Census finished: 118 documents graded, 3 unchanged, 2 failed (Acme (terms), Beta (privacy)), 412 clauses published.` (no bracket when none failed) |
+| `/census run` | `Census started: 82 services. I'll report as it goes.` then progress lines, then `Census finished: 118 documents graded, 3 unchanged, 2 failed (Acme (terms), Beta (privacy)), 412 clauses published.` (no bracket when none failed; at most ten names, then `and N more`) |
 | `/census run` while one runs | `A census run is already going.` |
+| `/census drop …` while a run is going | `A census run is going. Drop it when the run has finished.` |
 | the run itself raised | `Census stopped: RuntimeError.` |
-| `/census drop spotify.com` | `Dropped spotify.com: 12 rows removed, 5 clauses withdrawn from benchmarks.` or `Nothing in the census for spotify.com.` |
-| `/census anything-else` | `Usage: /census, /census run, or /census drop <domain>.` (escaped) |
+| `/census drop spotify.com` | `Dropped spotify.com: 12 rows removed, 5 clauses withdrawn from benchmarks.` or `Nothing in the census for spotify.com.` With Pinecone configured the clauses are withdrawn first and the rows deleted only when every located clause was withdrawn; otherwise `Couldn't withdraw every clause for spotify.com from benchmarks, so nothing was dropped. Try again.` |
+| `/census anything-else` | `Usage: /census, /census run, /census drop <domain>, or /census restore <domain>.` (escaped) |
+| `/census restore spotify.com` | `Restored spotify.com. The next /census run will grade it.` or `spotify.com was not dropped.` A dropped domain is remembered (in `kv`) and skipped by every later run until it is restored; a run's finished message ends with ` 1 dropped service skipped.` (or `N dropped services skipped.`) when it skipped any. |
 
 The run happens in a background task that the bot keeps a reference to, inside `sprite.stay_awake("census", expire="10m")`, and reports to the owner's chat.
 
@@ -612,7 +665,7 @@ Tap a flag for the harshest and gentlest. /radar spotify shows one service.
   One line per `shares` entry with a percentage above zero, in that order, and one button per line, two to a row: the capitalised label, data `rf:<flag>`.
 - `radar`, nothing graded: `The census hasn't been run yet.` with no buttons.
 - `flag_card`: `<b>Binding arbitration</b> · 50 of 82 services`, then `Harshest: Uber (Major 2.9), Lyft (Major 2.7)`, then `Gentlest: Tidal (Minor 0.8), Qobuz (Minor 1.1)`, then `<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. Information, not legal advice.</i>`. With no located clause, the two ranking lines are replaced by `No clause was located precisely enough to rank.`
-- `service_card`: `<b>Spotify</b> · census of 29 Nov 2026`; one line per standing flag, `🔴 Binding arbitration — Major (2.6/3)` (`— not scored` when it has no severity); when there are none, `🟢 None of the red flags I check for.`; then, when any flag has a clause, `<blockquote expandable><b>What the documents say</b>` with one line per clause as `<b>{Label}</b>: “{clause cut to 300 characters}”` and `</blockquote>`; then `<i>Information, not legal advice.</i>`. One button: `👀 Watch Spotify`, data `w:<domain>`.
+- `service_card`: `<b>Spotify</b> · census of 29 Nov 2026`; one line per standing flag, `🔴 Binding arbitration — Major (2.6/3)` (`— not scored` when it has no severity); then one line per document that needs saying: `⚪ I couldn't read its terms, so I say nothing about them.` when the service has no terms rows; `🟢 Terms: none of the red flags I check for.` when its terms were graded and nothing was found; `🟢 Privacy policy: none of the red flags I check for.` when its privacy policy was graded and nothing was found; `⚪ Privacy policy: not graded.` when it has no privacy rows (a service is never called clean for a document that was not read); then, when any flag has a clause, `<blockquote expandable><b>What the documents say</b>` with one line per clause as `<b>{Label}</b>: “{clause cut to 300 characters}”` and `</blockquote>`; then `<i>Information, not legal advice.</i>`. One button: `👀 Watch Spotify`, data `w:<domain>`.
 - `/radar spotify` for a service not in the census: `Spotify isn't in the census. /radar shows what is.`
 
 - [ ] **Step 1: Write the failing tests**
@@ -681,12 +734,14 @@ git commit -m "Add /radar: what popular services' terms say today"
 
 ### Task 7: The census on `/watch`, and watching several at once
 
+**Scope cut (28 Nov, under the index plan's cut order):** watching several services at once is not built. Only the **Census line** below is built, with its two tests (`test_watch_says_what_a_census_service_says_today` and `test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it`). `names_in`, `WATCH_OFFERS`, `_subscribe_by_name`, `_watch_many`, the offer, the closing message and the `wa` tap are left out; the `wa` button data from the foundation stays unused.
+
 **Files:**
 - Modify: `app/bot.py` (`_watch`, `handle`, `_dispatch`; new `names_in`, `WATCH_OFFERS`, `_subscribe_by_name`, `_watch_many`)
 - Test: `tests/test_bot.py`
 
 **Interfaces:**
-- Consumes: `census.standing_line`, `census.site` (Task 3), `advocate.EphemeralCache`, button data `wa` and `cl` (Lane 0), `agent.subscribe`, `find_terms_url`.
+- Consumes: `census.standing_line`, `census.own_site` (Task 3), `advocate.EphemeralCache`, button data `wa` and `cl` (Lane 0), `agent.subscribe`, `find_terms_url`.
 - Produces:
   - `bot.names_in(text: str) -> list[str]`: the names in a several-services message, or `[]`. A leading cue is required and removed, ignoring case: `/watch`, `watch`, `i use`, `i'm using` or `we use`. The rest is split on commas, semicolons, new lines, ` and ` and `&`; each piece is stripped of spaces and trailing punctuation and kept if it fully matches `taps.SERVICE_NAME` and is not in `NOT_SERVICES`; repeats (ignoring case) are dropped. The answer is `[]` unless two to eight names remain.
   - `bot.WATCH_OFFERS = advocate.EphemeralCache(600, 64 * 1024)`.
@@ -694,7 +749,7 @@ git commit -m "Add /radar: what popular services' terms say today"
 
 Behaviour and exact copy:
 
-- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.standing_line(conn, census.site(url))` is not `None`, send `<b>{Name}</b> today: {line}` and, on the next line, `Now reading a year of its past versions…`. The rest of `/watch` is unchanged.
+- **Census line.** In `_watch`, once the URL is known and before subscribing, if `census.own_site(conn, url)` gives a domain, send `<b>{census name}</b>'s own terms today: {line}` (the name is the one the census graded the service under, not the name of the page being watched, and the line is `census.standing_line(conn, domain)`). The send is best effort: if it fails the watch goes on and, on the next line, `Now reading a year of its past versions…`. A page that is not the census service's own gets no such line: a Google Doc is not Google's terms. The rest of `/watch` is unchanged.
 - **Offer.** When `names_in` finds names (for `/watch …` and for a plain message), send `Watch these 3? <b>Spotify</b>, <b>Netflix</b>, <b>Uber</b>` with buttons `Yes, watch all` (`wa:<ref>`) and `No` (`n`). Names are shown with their first letter capitalised.
 - **Yes, watch all.** Take the offer out of `WATCH_OFFERS`. If it is gone: `That offer has expired. Send me the names again.` Otherwise, inside one progress bubble, subscribe to each in turn with the stage `2 of 3: Netflix…`, then send one closing message:
 
@@ -767,13 +822,28 @@ async def test_watch_says_what_a_census_service_says_today(conn, tg, monkeypatch
 
     monkeypatch.setattr(agent, "subscribe", subscribe)
     await say(conn, tg, 1, "/watch https://acme.test/terms")
-    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b> today:"))
+    first = next(t for t in tg.to(1) if t.startswith("<b>Acme</b>'s own terms today:"))
     assert "🔴 binding arbitration (census, " in first and first.endswith("Now reading a year of its past versions…")
+
+
+async def test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    seed = census.Seed("Google", "https://policies.google.com/terms")
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)])
+    seen = []
+
+    async def subscribe(conn_, cl_, user, name, url, on_stage=None):
+        seen.append(url)
+        return watch(conn, user, name, url), []
+
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+    await say(conn, tg, 1, "/watch https://docs.google.com/document/d/abc/edit")
+    assert seen and not any(" today: " in t for t in tg.to(1))   # watched, but never with Google's grades
 ```
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `uv run pytest -q tests/test_bot.py -k "names_in or several_names or census_service"`
+Run: `uv run pytest -q tests/test_bot.py -k "names_in or several_names or census_service or platforms_grades"`
 Expected: FAIL (`AttributeError: module 'app.bot' has no attribute 'names_in'`).
 
 - [ ] **Step 3: Implement** in `app/bot.py`. In `handle`, look for several names before the single-name suggestion and before treating the text as a question.
@@ -801,12 +871,12 @@ Do this only after Lane 2 has merged and your branch is rebased on it. It is the
 - Test: `tests/test_census.py`, `tests/test_wrapped.py`
 
 **Interfaces:**
-- Consumes: `wrapped.WrappedStats.comparison` and `card.lines` (Lane 2), `census.shares`, `census.site`.
+- Consumes: `wrapped.WrappedStats.comparison` and `card.lines` (Lane 2), `census.shares`, `census.own_site`.
 - Produces:
   - `census.FLAG_PHRASES: dict[str, str]`: a verb phrase per flag that reads after "Your services" (`arbitration: "force arbitration"`, `auto_renews: "renew automatically"`, `data_sharing: "share or sell your data"`, `unilateral_changes: "let themselves change the terms"`, `content_licence: "take a broad licence to your content"`, `hard_to_cancel: "make cancelling hard"`, and one for each privacy flag in the same style).
   - `census.MIN_COMPARED = 5`, `census.MIN_GAP = 10`.
   - `census.comparison(conn, domains: Sequence[str]) -> str`: among the given domains that are in the census (at least `MIN_COMPARED`, else `""`), for each flag compare the share of them where it is found with the census-wide share; return `Your services {phrase} more often than most: {theirs}% against {census}%.` for the flag with the largest gap of at least `MIN_GAP` points, else `""`.
-  - `wrapped.stats` sets `comparison` from the member's services (`census.site(svc.terms_url)` for each).
+  - `wrapped.stats` sets `comparison` from the member's services (`census.own_site(conn, svc.terms_url)` for each, leaving out `None`).
 
 - [ ] **Step 1: Write the failing test** in `tests/test_census.py`
 
