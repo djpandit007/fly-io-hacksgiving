@@ -641,18 +641,58 @@ def test_flag_card_ranks_and_escapes_names(conn):
     census.save(conn, seed, "terms", seed.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0)], at=AT)
     lines = census.flag_card(conn, "arbitration").splitlines()
     assert lines[0] == "<b>Binding arbitration</b> · 3 of 3 services"
-    assert lines[1] == "Harshest: Acme (Major 2.8), A&lt;b&gt;&amp;C (Worth knowing 2.0), Beta (Minor 1.2)"
+    assert lines[1] == "Harshest: Acme (Major 2.8), A&lt;b&gt;&amp;C (Worth knowing 2.0)"
     assert census.flag_card(conn, "auto_renews").splitlines()[1] == "No clause was located precisely enough to rank."
 
 
 def test_flag_card_has_its_gentlest_line_and_says_it_is_not_advice(conn):
     for name, severity in (("Acme", 2.8), ("Beta", 1.2)):
         put(conn, name, severity)
-    assert census.flag_card(conn, "arbitration").splitlines()[2:] == [
-        "Gentlest: Beta (Minor 1.2), Acme (Major 2.8)",
+    assert census.flag_card(conn, "arbitration").splitlines()[1:] == [
+        "Harshest: Acme (Major 2.8)",
+        "Gentlest: Beta (Minor 1.2)",
         ("<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. "
          "Information, not legal advice.</i>"),
     ]
+
+
+def ranking_lines(conn, flag="arbitration"):
+    return [line for line in census.flag_card(conn, flag).splitlines() if line.startswith(("Harshest", "Gentlest"))]
+
+
+def test_flag_card_never_lists_a_service_as_both_harshest_and_gentlest(conn):
+    put(conn, "Acme", 2.8)
+    assert ranking_lines(conn) == ["Harshest: Acme (Major 2.8)"]  # one service: no gentlest line
+    put(conn, "Beta", 2.8)
+    assert ranking_lines(conn) == ["Harshest: Acme (Major 2.8)", "Gentlest: Beta (Major 2.8)"]  # a tie, still split
+    put(conn, "Gamma", 1.0)
+    assert ranking_lines(conn) == ["Harshest: Acme (Major 2.8), Beta (Major 2.8)", "Gentlest: Gamma (Minor 1.0)"]
+
+
+def test_flag_card_ranks_at_most_five_each_way(conn):
+    for n in range(11):
+        put(conn, f"S{n:02}", round(0.1 + 0.2 * n, 1))  # S00 gentlest .. S10 harshest
+    harsh, gentle = ranking_lines(conn)
+    assert harsh == ("Harshest: S10 (Worth knowing 2.1), S09 (Worth knowing 1.9), S08 (Worth knowing 1.7), "
+                     "S07 (Worth knowing 1.5), S06 (Minor 1.3)")
+    assert gentle == ("Gentlest: S00 (Cosmetic 0.1), S01 (Cosmetic 0.3), S02 (Minor 0.5), "
+                      "S03 (Minor 0.7), S04 (Minor 0.9)")  # S05, the middle one, is in neither
+
+
+def test_a_severity_word_agrees_with_the_number_beside_it(conn):
+    for name, severity in (("Acme", 2.46), ("Beta", 0.46)):
+        put(conn, name, severity)
+    assert ranking_lines(conn) == ["Harshest: Acme (Major 2.5)", "Gentlest: Beta (Minor 0.5)"]
+    assert census.service_card(conn, "acme").text.splitlines()[1] == "🔴 Binding arbitration — Major (2.5/3)"
+
+
+def test_service_card_names_the_service_as_most_recently_graded(conn):
+    old = Seed("Acme Old", "https://acme.test/terms", "https://acme.test/privacy")
+    census.save(conn, old, "privacy", old.privacy, "s" * 64, [FlagGrade(flag="ai_model_training", p=0.1)],
+                at=datetime(2026, 1, 1, tzinfo=UTC))
+    new = Seed("Acme", "https://acme.test/terms")
+    census.save(conn, new, "terms", new.terms, "s" * 64, [FlagGrade(flag="arbitration", p=0.1)], at=AT)
+    assert census.service_card(conn, "acme.test").text.startswith("<b>Acme</b> · ")
 
 
 def test_service_card_by_name_or_domain(conn):

@@ -373,18 +373,34 @@ def radar(conn: sqlite3.Connection) -> Outgoing:
     return Outgoing(text="\n".join(lines), buttons=[flat[i:i + 2] for i in range(0, len(flat), 2)])
 
 
+RANK_EACH_WAY = 5  # services named as the harshest, and as the gentlest, on a flag card
+
+
+def _severity(score: float) -> tuple[str, float]:
+    """The severity as shown: rounded to one decimal first, so its word agrees with the number."""
+    shown = round(score, 1)
+    return judge.severity_label(shown), shown
+
+
 def _ranking(rows: list[CensusRow]) -> str:
-    return ", ".join(f"{esc(r.name)} ({judge.severity_label(r.severity)} {r.severity:.1f})" for r in rows)
+    return ", ".join("{} ({} {:.1f})".format(esc(r.name), *_severity(r.severity)) for r in rows)
 
 
 def flag_card(conn: sqlite3.Connection, flag: str) -> str:
     """How many services have a flag, and the harshest and gentlest located, scored clauses of it."""
     share = next((s for s in shares(conn) if s.flag == flag), Share(flag=flag, found=0, of=0))
-    harshest, gentlest = ranked(conn, flag)
+    # Every located, scored clause, most severe first; the two ends are split so none is on both lists.
+    ordered, _ = ranked(conn, flag, n=share.found)
+    k = len(ordered)
+    harsh, gentle = min(RANK_EACH_WAY, (k + 1) // 2), min(RANK_EACH_WAY, k // 2)
+    harshest = ordered[:harsh]
+    gentlest = sorted(ordered[k - gentle:], key=lambda r: (r.severity, r.name)) if gentle else []
     lines = [f"<b>{esc(label(flag))}</b> · {share.found} of {share.of} services"]
     if harshest:
-        lines += [f"Harshest: {_ranking(harshest)}", f"Gentlest: {_ranking(gentlest)}"]
-    else:
+        lines.append(f"Harshest: {_ranking(harshest)}")
+    if gentlest:
+        lines.append(f"Gentlest: {_ranking(gentlest)}")
+    if not harshest:
         lines.append("No clause was located precisely enough to rank.")
     lines.append("<i>Ranked by how much the clause matters to the person agreeing, as Jev scored it. "
                  "Information, not legal advice.</i>")
@@ -419,12 +435,12 @@ def service_card(conn: sqlite3.Connection, query: str) -> Outgoing | None:
     if domain is None:
         return None
     rows = stored(conn, domain)
-    name = rows[0].name
+    name = max(rows, key=lambda r: r.graded_at).name  # the newest grading's name, should a seed be renamed
     graded = max(r.graded_at for r in rows)
     found = standing(conn, domain)
     head = [f"<b>{esc(name)}</b> · census of {graded:%d %b %Y}"]
     for r in found:
-        scored = f"{judge.severity_label(r.severity)} ({r.severity:.1f}/3)" if r.severity is not None else "not scored"
+        scored = "{} ({:.1f}/3)".format(*_severity(r.severity)) if r.severity is not None else "not scored"
         head.append(f"🔴 {esc(label(r.flag))} — {scored}")
     if not found:
         head.append("🟢 None of the red flags I check for.")
