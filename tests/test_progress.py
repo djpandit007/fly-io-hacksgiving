@@ -132,3 +132,17 @@ async def test_drafts_failing_during_quick_stages_fall_back_once():
         w.stage("b")
         await asyncio.sleep(0.02)
     assert not tg.called("draft") and 1 <= len(tg.called("typing")) <= 2
+
+
+async def test_quiet_stops_refreshes_and_later_stages():
+    tg = FakeTelegram()
+    async with progress.working(tg, 1, 7, refresh=0.01) as w:
+        w.stage("Rewinding…")
+        w.quiet()
+        w.quiet()  # safe to call twice
+        before = len(tg.called("draft"))
+        w.stage("Too late")
+        await asyncio.sleep(0.05)
+        assert len(tg.called("draft")) == before
+    assert "Too late" not in [c[2] for c in tg.called("draft")]
+    assert [c[3] for c in tg.called("react")] == ["👀", "👌"]

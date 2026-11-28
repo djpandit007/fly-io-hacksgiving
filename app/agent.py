@@ -213,6 +213,12 @@ def find_service(conn: sqlite3.Connection, url: str) -> Service | None:
     return None
 
 
+def is_onboarded(conn: sqlite3.Connection, url: str) -> bool:
+    """Whether this terms URL is a service already read at least once, so watching it costs nothing new."""
+    svc = find_service(conn, url)
+    return svc is not None and _has_history(conn, svc.id)
+
+
 def add_service(conn: sqlite3.Connection, name: str, url: str) -> Service:
     """The shared service for this terms URL, created if new.
 
@@ -559,16 +565,18 @@ def past_material_changes(conn: sqlite3.Connection, service_id: int, days: int =
 
 async def scout_text(
     cl: Clients, url: str, public: swarm.PublicPage | None = None, links: list[tuple[str, str]] | None = None,
+    *, on_stage: Stage = no_stage,
 ) -> str:
     """The page rendered by the Scout Sprite (headless browser under a DNS lock), or "" when the
     Scout is not configured or fails. Only a public service page (`public`) keeps its evidentiary
     screenshot; a private check asks for none and keeps nothing. When `links` is given, the policy
-    links the Scout saw are added to it as (url, text): untrusted, for `discover.companions_from_links`."""
+    links the Scout saw are added to it as (url, text): untrusted, for `discover.companions_from_links`.
+    `on_stage` is told each step of the Scout's job."""
     sw = getattr(cl, "swarm", None)
     if sw is None or not sw.available("scout"):
         return ""
     try:
-        result = await sw.scout(url, screenshot=public is not None)
+        result = await sw.scout(url, screenshot=public is not None, on_stage=on_stage)
     except BlockedURL:
         raise
     except Exception as exc:  # noqa: BLE001 — the Scout is an optional step; fall back to Exa
@@ -589,7 +597,7 @@ async def scout_text(
 
 async def page_text(
     cl: Clients, url: str, *, public: swarm.PublicPage | None = None, may_scout: Callable[[], bool] | None = None,
-    links: list[tuple[str, str]] | None = None,
+    links: list[tuple[str, str]] | None = None, on_stage: Stage = no_stage,
 ) -> str:
     """A terms page as normalised text.
 
@@ -600,7 +608,7 @@ async def page_text(
     kept as evidence under `<service_id>/<doc_role>/<sha>.png`; member checks keep nothing.
     `may_scout`, when given, is asked just before a Scout crawl (a member's daily allowance); False
     skips the Scout and goes on to the other fallbacks. `links`, when given, collects the policy links a
-    Scout crawl saw (see `scout_text`).
+    Scout crawl saw (see `scout_text`). `on_stage` is passed to the Scout to narrate its steps.
     """
     text, is_pdf, error = "", False, None
     try:
@@ -617,7 +625,7 @@ async def page_text(
         log.info("direct fetch of %s failed (%s); trying fallbacks", url, type(exc).__name__)
 
     if not is_pdf and (may_scout is None or may_scout()):
-        candidate = await scout_text(cl, url, public, links)
+        candidate = await scout_text(cl, url, public, links, on_stage=on_stage)
         if len(candidate) >= MIN_HTML_CHARS:
             return candidate
         text = max(text, candidate, key=len)
@@ -849,7 +857,7 @@ async def _discover_companions(conn: sqlite3.Connection, svc: Service) -> None:
 
 async def _onboard_document(
     conn: sqlite3.Connection, cl: Clients, svc: Service, doc: ServiceDocument,
-    links: list[tuple[str, str]] | None = None,
+    links: list[tuple[str, str]] | None = None, on_stage: Stage = no_stage,
 ) -> None:
     """Backfill a year of one document's history, then take its live version."""
     if doc.role == "terms":
@@ -859,7 +867,9 @@ async def _onboard_document(
     for version in versions:
         await record_version(conn, cl, svc, version.text, version.taken_at, version.origin, doc)
     try:
-        text = await page_text(cl, url, public=swarm.PublicPage(service_id=svc.id, doc_role=doc.role), links=links)
+        text = await page_text(
+            cl, url, public=swarm.PublicPage(service_id=svc.id, doc_role=doc.role), links=links, on_stage=on_stage,
+        )
         await record_version(conn, cl, svc, text, datetime.now(UTC), "live", doc)
     except Exception as exc:  # noqa: BLE001
         log.warning("live fetch failed for %s (%s): %s", svc.name, doc.role, exc)
@@ -914,21 +924,21 @@ async def refresh_companions(
             log.warning("baseline of %s's new %s failed: %s", svc.name, doc.role, type(exc).__name__)
 
 
-async def onboard_service(conn: sqlite3.Connection, cl: Clients, svc: Service) -> None:
+async def onboard_service(conn: sqlite3.Connection, cl: Clients, svc: Service, on_stage: Stage = no_stage) -> None:
     """Once per service: find its Policy Bundle, then for each document backfill a year of history and
     take the live version; finally fetch the community grade. The terms go first, so companion links
     the Scout sees on a page that needs a browser join the bundle before it is onboarded."""
     await _discover_companions(conn, svc)
     links: list[tuple[str, str]] = []
     terms = documents_for(conn, svc)[0]
-    await _onboard_document(conn, cl, svc, terms, links)
+    await _onboard_document(conn, cl, svc, terms, links, on_stage)
     await _companions_from_scout(conn, svc, links)
     _companions_checked(conn, svc)
     for doc in documents_for(conn, svc):
         if doc.role == "terms":
             continue
         try:  # a companion that can't be read (bad archive reply, judge error) never blocks the watch
-            await _onboard_document(conn, cl, svc, doc)
+            await _onboard_document(conn, cl, svc, doc, on_stage=on_stage)
         except Exception as exc:  # noqa: BLE001
             log.warning("onboarding %s's %s failed: %s", svc.name, doc.role, type(exc).__name__)
     if rating := await tosdr.lookup(svc.domain or svc.name):
@@ -948,7 +958,7 @@ async def subscribe(
         if not _has_history(conn, svc.id):
             on_stage("Looking up a year of past versions…")
             async with locks.hold(f"service:{svc.id}"):
-                await onboard_service(conn, cl, svc)
+                await onboard_service(conn, cl, svc, on_stage)
         svc = one(Service, conn.execute("SELECT * FROM services WHERE id = ?", (svc.id,))) or svc
     conn.execute(
         "INSERT OR IGNORE INTO subscriptions (user_id, service_id, created_at) VALUES (?, ?, ?)",
@@ -958,6 +968,46 @@ async def subscribe(
     vectors: dict[int, list[float]] = {}
     reports = [await report_for(conn, cl, c, svc, user, vectors) for c in past_material_changes(conn, svc.id)]
     return svc, reports
+
+
+def showcase_change(conn: sqlite3.Connection) -> tuple[Service, Change] | None:
+    """The owner's showcase service (named in `showcase_service`, ignoring case) and one of its stored
+    material changes: the newest that offers an opt-out, else the newest. None when there is nothing to show.
+
+    Only a service the owner watches counts (lowest id if two share the name). A service's name comes
+    from its domain, so a look-alike that only members watch must never be shown as the real company."""
+    wanted = settings.showcase_service.strip().casefold()
+    if not wanted:
+        return None
+    named = [
+        s for s in rows(Service, conn.execute(
+            """SELECT s.* FROM services s
+               JOIN subscriptions x ON x.service_id = s.id
+               JOIN users u ON u.id = x.user_id AND u.role = 'owner'
+               ORDER BY s.id"""
+        ))
+        if s.name.casefold() == wanted
+    ]
+    if not named:
+        return None
+    svc = named[0]
+    material = rows(Change, conn.execute(
+        """SELECT * FROM changes WHERE service_id = ? AND (material >= ? OR partial = 1)
+           ORDER BY effective_at DESC, id DESC""",
+        (svc.id, settings.material_threshold),
+    ))
+    if not material:
+        return None
+    offering = [c for c in material if c.opt_out is not None and c.opt_out >= advocate.OPT_OUT_THRESHOLD]
+    return svc, (offering or material)[0]
+
+
+def watch_existing(conn: sqlite3.Connection, user: User, svc: Service) -> None:
+    """Put an already-read service on a member's watchlist: no fetching, no judging, no new-service quota."""
+    conn.execute(
+        "INSERT OR IGNORE INTO subscriptions (user_id, service_id, created_at) VALUES (?, ?, ?)",
+        (user.id, svc.id, now()),
+    )
 
 
 def unsubscribe(conn: sqlite3.Connection, user: User, service_id: int) -> Service | None:
@@ -1013,12 +1063,20 @@ def rated(kind: AnswerKind, **meta) -> Answer:
     return Answer(kind=kind, model=settings.writer_model, prompt_version=writer.PROMPT_VERSIONS[kind], **meta)
 
 
+def inspector_rows(change_id: int) -> Buttons:
+    """The inspector row of a change alert: the word diff, and how the change was read and judged."""
+    return [[("🔍 What changed", taps.build("cd", str(change_id))),
+             ("🔬 How I checked", taps.build("ch", str(change_id)))]]
+
+
 def alert(report: ChangeReport, svc: Service) -> Outgoing:
-    """A material change as delivered to one watcher: the report, an unwatch button, and 👍/👎 when the
-    writer wrote its summary (a raw redline isn't the writer's answer to rate)."""
-    buttons: Buttons = [[unwatch_button(svc)]]
+    """A material change as delivered to one watcher: the report, the inspector row, an opt-out button
+    when the judge found one, an unwatch button, and 👍/👎 when the writer wrote its summary (a raw
+    redline isn't the writer's answer to rate)."""
+    buttons: Buttons = inspector_rows(report.change_id)
     if report.verdict and advocate.wants_change_button(report.verdict.opt_out):
         buttons.append([advocate.change_button(report.change_id)])
+    buttons.append([unwatch_button(svc)])
     return Outgoing(text=report.to_html(), buttons=buttons,
                     rate=rated("alert", change_id=report.change_id) if report.written else None)
 
@@ -1335,7 +1393,7 @@ async def check_url(
         # One member's links can't keep the one Scout busy for everyone else: a daily allowance of crawls.
         def may_scout() -> bool:
             return quota.take(conn, "scout", user.id, quota.SCOUT_CHECKS_PER_DAY)
-    text = await page_text(cl, url, may_scout=may_scout)
+    text = await page_text(cl, url, may_scout=may_scout, on_stage=on_stage)
     host = (urlparse(url).hostname or url).removeprefix("www.")
     # A page users write (a repository, a hosted doc) is checked as usual, but never authorizes a notice.
     owner = None if discover.is_user_content(url) else host

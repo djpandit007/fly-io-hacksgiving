@@ -11,7 +11,7 @@ import httpx
 import pytest
 import respx
 
-from app import agent, db, intake, mail, users
+from app import agent, db, intake, mail, notify, quota, users
 from app.telegram import Incoming
 from tests.test_bot import FakeTelegram, say
 
@@ -504,3 +504,186 @@ async def test_email_overview_covers_only_the_cards_shown(conn, member, monkeypa
     cards = await intake._terms_update(conn, agent.Clients(), None, member, "svc.test")
     assert seen == [["H3", "H4", "H5"]]
     assert cards[1] == "OVERVIEW" and len(cards) == 5  # header, overview, the 3 cards it describes
+
+
+@respx.mock
+async def test_confirming_a_join_on_a_full_bot_says_so_by_email_and_stays_pending(conn, tg, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 1)
+    code = users.start_email_only_join(conn, "join-code", "late@example.com")
+    users.join_member(conn, "join-code", chat_id=7)  # the last seat goes to someone else
+    respx.post(f"{AM}/messages/send", name="send").mock(return_value=httpx.Response(200, json={}))
+    confirm = mock_message(**{"from": "late@example.com", "subject": "Re: Confirm", "text": f"Me. {code}"})
+    await process(conn, tg)
+    assert users.FULL in json.loads(confirm.calls[0].request.content)["text"]
+    assert users.pending_by_address(conn, "late@example.com").status == "pending"
+
+
+# --- daily limits on email intake ----------------------------------------------------------------
+
+def replies(route) -> list[str]:
+    return [json.loads(c.request.content)["text"] for c in route.calls]
+
+
+def used(conn, user, name) -> int:
+    return quota._used(conn, name, user.id, datetime.now(UTC).date().isoformat())
+
+
+def spend(conn, user, name, n):
+    for _ in range(n):
+        assert quota.take(conn, name, user.id, n)
+
+
+def attachments(n):
+    files = [{"attachment_id": f"a{i}", "filename": f"doc{i}.pdf", "content_type": "application/pdf", "size": 10}
+             for i in range(n)]
+    for i in range(n):
+        respx.get(f"{AM}/threads/t1/attachments/a{i}").mock(
+            return_value=httpx.Response(200, json={"download_url": f"https://files.agentmail.test/a{i}"}))
+        respx.get(f"https://files.agentmail.test/a{i}").mock(return_value=httpx.Response(200, content=b"%PDF-1.4"))
+    return files
+
+
+@pytest.fixture
+def readers(monkeypatch):
+    """Fake every reader email can reach; returns what each was asked to read."""
+    calls = []
+
+    async def fake_intake(conn_, cl, user, filename, content):
+        calls.append(("file", filename))
+        return "<b>File card</b>"
+
+    async def fake_url(cl, url, **kw):
+        calls.append(("url", url))
+        return "<b>URL card</b>"
+
+    async def fake_card(cl, title, text, domain=None, **kw):
+        calls.append(("text", title))
+        return "<b>Text card</b>"
+
+    monkeypatch.setattr(agent, "intake_file", fake_intake)
+    monkeypatch.setattr(agent, "check_url", fake_url)
+    monkeypatch.setattr(agent, "verdict_card", fake_card)
+    return calls
+
+
+@respx.mock
+async def test_a_members_email_past_the_message_ceiling_does_no_work_and_is_told_once(conn, tg, member, readers, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 1)
+    for _ in range(3):
+        respx.reset()
+        reply = mock_message(subject="Fwd: My gym contract", text="Clause. " * 80)
+        await process(conn, tg)
+    assert readers == [("text", "My gym contract")]
+    assert not reply.called   # the third: told already, so no reply at all
+    assert tg.to(7) == ["<b>Text card</b>"]
+
+
+@respx.mock
+async def test_the_ceiling_notice_goes_by_email_once(conn, tg, member, readers, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 0)
+    reply = mock_message(subject="Fwd: My gym contract", text="Clause. " * 80)
+    await process(conn, tg)
+    assert readers == [] and replies(reply) == [
+        "That's today's limit of 0 messages on this shared bot. It resets at midnight UTC." + notify.FOOTER]
+    await process(conn, tg)
+    assert len(reply.calls) == 1 and tg.sent == []
+
+
+@respx.mock
+async def test_attachments_links_and_bodies_each_spend_a_check(conn, tg, member, readers):
+    mock_message(attachments=attachments(2))
+    await process(conn, tg)
+    respx.reset()
+    mock_message(text="Please read https://acme.test/legal/terms before signing.")
+    await process(conn, tg)
+    respx.reset()
+    mock_message(subject="Fwd: My gym contract", text="Clause. " * 80)
+    await process(conn, tg)
+    assert [kind for kind, _ in readers] == ["file", "file", "url", "text"]
+    assert used(conn, member, "check") == 4 and used(conn, member, "message") == 3
+
+
+@respx.mock
+async def test_email_checks_are_refused_past_the_daily_limit(conn, tg, member, readers):
+    limit = f"That's today's limit of {quota.CHECKS_PER_DAY} documents and links on this shared bot. It resets at midnight UTC."
+    spend(conn, member, "check", quota.CHECKS_PER_DAY - 1)
+    reply = mock_message(attachments=attachments(3))
+    await process(conn, tg)
+    assert readers == [("file", "doc0.pdf")]
+    assert replies(reply)[0].count(limit) == 1 and tg.to(7) == ["<b>File card</b>", limit]
+    for kw in ({"text": "Please read https://acme.test/legal/terms before signing."},
+               {"subject": "Fwd: My gym contract", "text": "Clause. " * 80}):
+        respx.reset()
+        reply = mock_message(**kw)
+        await process(conn, tg)
+        assert replies(reply) == [limit + notify.FOOTER]
+    assert readers == [("file", "doc0.pdf")] and used(conn, member, "check") == quota.CHECKS_PER_DAY
+
+
+def forwarded_update(monkeypatch):
+    """A forwarded "we've updated our terms" email from a service nobody has read yet."""
+    text = "---------- Forwarded message ---------\nFrom: Spotify <no-reply@spotify.com>\nWe've updated our Terms of Use."
+    subscribed = []
+
+    async def fake_find(query, cl=None, client=None):
+        return "https://www.spotify.com/us/legal/end-user-agreement"
+
+    async def fake_subscribe(conn_, cl, user, name, url):
+        subscribed.append(user.id)
+        return agent.add_service(conn_, name, url), []
+
+    async def no_fresh(conn_, cl, s):
+        return agent.BundleCheck()
+
+    async def no_overview(cl, s, reports):
+        return None
+
+    monkeypatch.setattr(intake, "find_terms_url", fake_find)
+    monkeypatch.setattr(agent, "subscribe", fake_subscribe)
+    monkeypatch.setattr(agent, "check_bundle", no_fresh)
+    monkeypatch.setattr(agent, "overview", no_overview)
+    return mock_message(subject="Fwd: We've updated our Terms of Use", text=text), subscribed
+
+
+@respx.mock
+async def test_a_forwarded_update_for_a_new_service_spends_a_new_service(conn, tg, member, monkeypatch):
+    _, subscribed = forwarded_update(monkeypatch)
+    await process(conn, tg)
+    assert subscribed == [member.id] and used(conn, member, "new_service") == 1
+
+
+@respx.mock
+async def test_a_forwarded_update_is_refused_past_the_new_service_limit(conn, tg, member, monkeypatch):
+    limit = (f"That's today's limit of {quota.NEW_SERVICES_PER_DAY} new services on this shared bot. Services someone "
+             "already watches are still instant. The limit resets at midnight UTC.")
+    spend(conn, member, "new_service", quota.NEW_SERVICES_PER_DAY)
+    reply, subscribed = forwarded_update(monkeypatch)
+    await process(conn, tg)
+    assert subscribed == [] and replies(reply) == [limit + notify.FOOTER] and tg.to(7) == [limit]
+
+
+@respx.mock
+async def test_the_owners_email_is_never_limited(conn, tg, readers, monkeypatch):
+    owner = users.claim_owner(conn, 1, "owner-code")
+    conn.execute("UPDATE users SET email = 'member@example.com' WHERE id = ?", (owner.id,))
+    for name in ("MESSAGES_PER_DAY", "CHECKS_PER_DAY", "NEW_SERVICES_PER_DAY"):
+        monkeypatch.setattr(quota, name, 0)
+    mock_message(attachments=attachments(2))
+    await process(conn, tg)
+    respx.reset()
+    mock_message(text="Please read https://acme.test/legal/terms before signing.")
+    await process(conn, tg)
+    respx.reset()
+    _, subscribed = forwarded_update(monkeypatch)
+    await process(conn, tg)
+    assert [kind for kind, _ in readers] == ["file", "file", "url"] and subscribed == [owner.id]
+    assert conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE 'quota:%'").fetchone()[0] == 0
+
+
+@respx.mock
+async def test_an_unknown_senders_email_is_handled_as_before_and_counts_nothing(conn, tg, readers, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 0)
+    reply = mock_message(**{"from": "stranger@example.com", "text": "x" * 500})
+    await process(conn, tg)
+    assert not reply.called and readers == [] and tg.sent == []
+    assert conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE 'quota:%'").fetchone()[0] == 0

@@ -52,6 +52,18 @@ def _no_census_run():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_card_caches():
+    """A reopened change's embedding and benchmark are cached per process; each test starts without them."""
+    from app import inspector
+
+    for cache in (inspector.CARD_VECTORS, inspector.CARD_BENCHMARKS):
+        cache.clear()
+    yield
+    for cache in (inspector.CARD_VECTORS, inspector.CARD_BENCHMARKS):
+        cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _scout_crawls_the_url_as_given(monkeypatch):
     """No test follows real redirects before a Scout crawl; tests/test_swarm.py tests landing_url itself."""
     from app import swarm

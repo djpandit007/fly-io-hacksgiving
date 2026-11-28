@@ -77,6 +77,11 @@ def registrable_domain(host: str) -> str:
     return parts.top_domain_under_public_suffix or host.lower().strip(".")
 
 
+def display_name(host: str) -> str:
+    """A service's name from its host: "www.amazon.co.uk" is "Amazon", "acme.netlify.app" is "Acme"."""
+    return registrable_domain(host).removeprefix("www.").split(".")[0].capitalize()
+
+
 def _host_is(host: str, suffix: str) -> bool:
     return host == suffix or host.endswith("." + suffix)
 

@@ -314,8 +314,10 @@ unauthenticated GitHub limit is 60 calls an hour, so keep the per-document calls
 ## Lane 4: guests and the submission kit
 
 **4.1 Limits.** For every member except the owner, per UTC day (`app/quota.py`): 5 new services
-onboarded, 15 documents or links checked, 30 questions. Services someone already watches stay free
-and instant. No more than 50 members in all (`users.join_member`). The join link goes in the form's
+onboarded, 15 documents or links checked, 30 questions, and 200 messages or taps in all (the
+backstop for paths outside the other three, such as a name lookup or `/wrapped`). Services someone
+already watches stay free and instant. No more than 50 members in all (`users.join_member`); an
+unconfirmed email join holds no seat, and at most 20 are started in a day. The join link goes in the form's
 notes for judges, not in the README or the public post, so spend stays bounded without a global
 meter. Each message at a limit says so plainly.
 

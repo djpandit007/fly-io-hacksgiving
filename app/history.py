@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from urllib.parse import quote
@@ -22,6 +23,12 @@ log = logging.getLogger(__name__)
 
 OTA_REPOS = ("OpenTermsArchive/pga-versions", "OpenTermsArchive/contrib-versions")
 OTA_DOCS = ("Terms of Service", "Privacy Policy")
+FOLDER_TTL_S = 24 * 3600    # how long a repo's folder listing is trusted
+FAILED_TTL_S = 600          # a refused listing is retried sooner
+
+# repo -> (expiry on _clock, case-folded folder name -> real folder name)
+_FOLDERS: dict[str, tuple[float, dict[str, str]]] = {}
+_clock = time.monotonic     # a seam, so tests can move time without touching the event loop's clock
 
 
 class Version(BaseModel):
@@ -30,9 +37,30 @@ class Version(BaseModel):
     origin: Literal["ota", "wayback"]
 
 
+async def ota_folder(client: httpx.AsyncClient, repo: str, service: str) -> str:
+    """The repo's top-level folder named `service` ignoring case ("Youtube" -> "YouTube"), else `service`.
+
+    One listing per repo, cached; a failed listing never blocks the lookup, it just uses the name as given.
+    """
+    cached = _FOLDERS.get(repo)
+    if cached is None or cached[0] <= _clock():
+        folders: dict[str, str] = {}
+        ttl = FAILED_TTL_S
+        try:
+            resp = await client.get(f"https://api.github.com/repos/{repo}/git/trees/HEAD", headers={"Accept": "application/vnd.github+json"})
+            if resp.status_code == 200:
+                folders = {e["path"].casefold(): e["path"] for e in resp.json().get("tree", []) if e.get("type") == "tree"}
+                ttl = FOLDER_TTL_S
+        except (httpx.HTTPError, ValueError) as exc:
+            log.info("OTA folder listing failed for %s: %s", repo, exc)
+        cached = (_clock() + ttl, folders)
+        _FOLDERS[repo] = cached
+    return cached[1].get(service.casefold(), service)
+
+
 async def ota_versions(client: httpx.AsyncClient, service: str, since: datetime, document: str = "Terms of Service") -> list[Version]:
-    path = f"{service}/{document}.md"
     for repo in OTA_REPOS:
+        path = f"{await ota_folder(client, repo, service)}/{document}.md"
         resp = await client.get(
             f"https://api.github.com/repos/{repo}/commits",
             params={"path": path, "since": since.isoformat(), "per_page": 30},

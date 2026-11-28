@@ -1,14 +1,18 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import respx
 
-from app import agent, bot, census, db, ledger, users
+from app import agent, bot, card, census, db, inspector, ledger, quota, users
+from app.config import Settings
+from app.outgoing import Outgoing
 from app.telegram import Incoming
+from tests.test_inspector import seed
 
 
 class FakeTelegram:
@@ -20,12 +24,14 @@ class FakeTelegram:
         self.calls: list[tuple] = []     # (method, *args) for everything that isn't sendMessage
         self.documents: list[dict] = []  # every sent document: chat, filename, content, caption, mime
         self.photos: list[dict] = []     # every sent photo: chat, filename, content, caption
+        self.order: list[tuple[str, int]] = []  # ("message" | "document" | "photo", chat) in the order sent
         self.configured = True
         self._next_id = 100
 
     async def send(self, chat, text, *, buttons=None, reply_to=None, markup=None):
         self._next_id += 1
         self.sent.append((chat, text))
+        self.order.append(("message", chat))
         self.messages.append({"chat": chat, "text": text, "buttons": buttons, "reply_to": reply_to,
                               "markup": markup, "id": self._next_id})
         return [self._next_id]
@@ -34,11 +40,13 @@ class FakeTelegram:
         self._next_id += 1
         self.documents.append({"chat": chat, "filename": filename, "content": content, "caption": caption,
                                "mime": mime})
+        self.order.append(("document", chat))
         return self._next_id
 
     async def send_photo(self, chat, filename, content, *, caption=""):
         self._next_id += 1
         self.photos.append({"chat": chat, "filename": filename, "content": content, "caption": caption})
+        self.order.append(("photo", chat))
         return self._next_id
 
     async def answer_callback(self, callback_id, text="", alert=False):
@@ -80,6 +88,16 @@ def conn(tmp_path):
 @pytest.fixture
 def tg():
     return FakeTelegram()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_showcase_caches():
+    """The showcase's per-change caches live for the process; change ids repeat across test databases."""
+    bot.SHOWCASE_VECTORS.clear()
+    bot.SHOWCASE_BENCHMARKS.clear()
+    yield
+    bot.SHOWCASE_VECTORS.clear()
+    bot.SHOWCASE_BENCHMARKS.clear()
 
 
 async def say(conn, tg, chat, text, name="Someone", **fields):
@@ -376,6 +394,122 @@ def answers(tg):
     return [c[2] for c in tg.called("answer")]
 
 
+async def test_a_watcher_opens_the_diff_and_a_stranger_gets_nothing(conn, tg):
+    a, b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>What changed in Acme")
+    await tap(conn, tg, a.chat_id, f"v1:ch:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>🔬 How I checked this</b>")
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:cd:{change.id}")
+    await tap(conn, tg, b.chat_id, f"v1:ch:{change.id}")
+    assert len(tg.sent) == before and [c[2] for c in tg.called("answer")][-2:] == [bot.STALE_TAP] * 2
+
+
+async def test_a_watcher_opens_a_past_change_and_its_list_and_a_stranger_gets_nothing(conn, tg):
+    from types import SimpleNamespace
+
+    a, b, svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert tg.to(a.chat_id)[-1].startswith("<b>Acme</b> changed") and answers(tg)[-1] == "Opening…"
+    day = datetime.now(UTC) - timedelta(days=2)  # inside the list's 365-day window
+    conn.execute("UPDATE changes SET effective_at = ? WHERE id = ?", (day.isoformat(), change.id))
+    await tap(conn, tg, a.chat_id, f"v1:cl:{svc.id}")
+    listing = tg.last(a.chat_id)
+    assert listing["text"] == "<b>Acme</b>: 1 material change in the past year. Tap one to open it."
+    assert listing["buttons"][0][0] == (f"{day:%d %b} · 3. Arbitration", f"v1:co:{change.id}")
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:co:{change.id}", cl=cl)
+    await tap(conn, tg, b.chat_id, f"v1:cl:{svc.id}")
+    assert len(tg.sent) == before and answers(tg)[-2:] == [bot.STALE_TAP] * 2
+
+
+async def test_a_failed_open_after_opening_tells_the_member_in_the_chat(conn, tg, monkeypatch):
+    async def broken(conn_, cl, user, change_id):
+        raise RuntimeError("secret provider detail")
+
+    monkeypatch.setattr(inspector, "full_card", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}")
+    assert answers(tg) == ["Opening…"]
+    assert tg.to(a.chat_id) == ["Something went wrong. Please try again."]
+
+
+async def test_a_quick_tap_failing_before_it_answers_gets_only_the_callback_answer(conn, tg, monkeypatch):
+    def broken(conn_, user, change_id):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(inspector, "watched_change", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert answers(tg) == ["Something went wrong. Please try again."] and tg.to(a.chat_id) == []
+
+
+async def test_a_failed_slow_tap_arriving_answered_keeps_its_chat_message(conn, tg, monkeypatch):
+    async def broken(conn_, cl, tg_, user, arg, reply_to):
+        raise RuntimeError("discovery down")
+
+    monkeypatch.setattr(bot, "_watch", broken)
+    await say(conn, tg, 2, "/start join-code")
+    before = len(tg.to(2))
+    # main.py answers a slow tap ("On it…") and queues it without its callback id.
+    await bot.handle(conn, None, tg, Incoming(kind="tap", chat_id=2, data="v1:w:notion", callback_id=None))
+    assert tg.to(2)[before:] == ["Something went wrong: discovery down"] and answers(tg) == []
+
+
+def fake_benchmark_providers(monkeypatch, peers: bool) -> list[str]:
+    """Fake embed, clause severity and peer query, recording each call; `peers` says whether the
+    query finds enough public services for a comparison. No real provider is reached."""
+    from app import benchmark, judge, memory
+
+    calls: list[str] = []
+
+    async def embed(gw, text, kind, **kw):
+        calls.append("embed")
+        return [0.1, 0.2]
+
+    async def clause_severity(ai, texts):
+        calls.append("severity")
+        return [2.0]
+
+    async def benchmark_clause(gw, text, category, severity, **kw):
+        calls.append("benchmark")
+        if peers:
+            return benchmark.Benchmark(
+                percentile=80.0, cohort_size=4, opt_out_share=0.25, gentler=["Peer A", "Peer B"]
+            )
+        return None  # too few peers: the card goes out without a benchmark
+
+    monkeypatch.setattr(memory, "embed", embed)
+    monkeypatch.setattr(judge, "clause_severity", clause_severity)
+    monkeypatch.setattr(benchmark, "benchmark_clause", benchmark_clause)
+    return calls
+
+
+async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg, monkeypatch):
+    calls = fake_benchmark_providers(monkeypatch, peers=True)
+    a, _b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    cards = tg.to(a.chat_id)
+    assert [t.startswith("<b>Acme</b> changed") for t in cards] == [True, True]
+    assert all("📊 More severe than 80%" in t for t in cards)
+
+
+async def test_an_open_with_no_comparison_asks_again_on_the_next_open(conn, tg, monkeypatch):
+    calls = fake_benchmark_providers(monkeypatch, peers=False)
+    a, _b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"] and change.id not in inspector.CARD_BENCHMARKS
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark", "severity", "benchmark"]  # the embedding stays cached
+
+
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):
     await tap(conn, tg, 9, "v1:u:1")
     assert answers(tg) == [bot.PRIVATE_TAP] and tg.called("answer")[0][3] is True
@@ -468,9 +602,9 @@ async def test_member_claiming_ownership_later_gets_the_owner_menu(conn, tg):
 
 async def test_help_and_welcome_carry_buttons(conn, tg):
     await say(conn, tg, 2, "/start join-code")
-    assert tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.last(2)["buttons"] == bot.help_buttons(conn)
     await say(conn, tg, 2, "/help")
-    assert tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.last(2)["buttons"] == bot.help_buttons(conn)
 
 
 async def test_help_buttons_do_what_the_commands_do(conn, tg):
@@ -488,12 +622,13 @@ async def test_help_buttons_do_what_the_commands_do(conn, tg):
     assert all(w in tg.to(2)[-1] for w in ("link", "PDF", "screenshot", "photo", "before you agree", "redline kit"))
 
 
-async def test_help_publishes_jurisdiction_and_redline(conn, tg):
+async def test_help_publishes_jurisdiction_and_redline(conn, tg, monkeypatch):
+    showcase(monkeypatch, "")
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "/help")
     assert "/jurisdiction" in tg.to(2)[-1] and "/redline" in tg.to(2)[-1] and "/members" not in tg.to(2)[-1]
     assert "/dashboard" not in tg.to(2)[-1]
-    labels = {label for row in bot.HELP_BUTTONS for label, _ in row}
+    labels = {label for row in bot.help_buttons(conn) for label, _ in row}
     assert labels == {"👀 Watch a service", "📋 My list", "⏰ Deadlines", "🔎 How checks work"}
 
 
@@ -660,7 +795,7 @@ async def test_watch_result_has_an_unwatch_button_on_its_last_message(conn, tg, 
     await bot.handle(conn, SimpleNamespace(ai=None), tg, Incoming(chat_id=2, text="/watch https://svc.test/terms"))
     sent = tg.messages[before:]
     assert len(sent) > 1 and all(m["buttons"] is None for m in sent[:-1])
-    assert sent[-1]["buttons"] == [[("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
+    assert sent[-1]["buttons"] == [[("🔎 Open a change", f"v1:cl:{svc.id}")], [("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
 
 
 # --- Explaining flags -----------------------------------------------------------------------------
@@ -796,8 +931,62 @@ async def test_wrapped_is_rated(conn, tg, monkeypatch):
 
     monkeypatch.setattr(agent, "wrapped", fake_wrapped)
     await say(conn, tg, 2, "/start join-code")
+    watch(conn, users.by_chat(conn, 2))  # an empty watchlist has no year to wrap up
     await say(conn, tg, 2, "/wrapped", message_id=80)
     assert [label for label, _ in tg.last(2)["buttons"][-1]] == ["👍", "👎"]
+
+
+async def dissent(conn_, cl_, user):
+    return Outgoing(text="<b>Agreed Wrapped</b>\nI dissent.")
+
+
+async def watch_with_text(conn, user):
+    """Watch a service whose terms are stored, so the year has words to count."""
+    svc = watch(conn, user)
+    await agent.record_version(conn, None, svc, "word " * 500, datetime.now(UTC), "live")
+    return svc
+
+
+async def test_wrapped_sends_the_card_then_the_text(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    await watch_with_text(conn, users.owner(conn))
+    monkeypatch.setattr(agent, "wrapped", dissent)
+    tg.order.clear()
+    await say(conn, tg, 1, "/wrapped")
+    [photo] = tg.photos
+    year = datetime.now(UTC).year
+    assert photo["content"][:4] == b"\x89PNG" and photo["filename"] == f"agreed-wrapped-{year}.png"
+    assert photo["caption"] == f"<b>Agreed Wrapped {year}</b>" and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+    # The dissent is the last thing sent, and the card went out before it.
+    assert tg.messages[-1]["text"] == "<b>Agreed Wrapped</b>\nI dissent." and tg.order[-1] == ("message", 1)
+    assert tg.order.index(("photo", 1)) < len(tg.order) - 1
+
+
+async def test_wrapped_sends_no_card_of_zeros(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    watch(conn, users.owner(conn))  # watched, but no text of its terms was ever stored
+    monkeypatch.setattr(agent, "wrapped", dissent)
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+
+
+async def test_wrapped_falls_back_to_the_text_when_the_card_fails(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    await watch_with_text(conn, users.owner(conn))
+    monkeypatch.setattr(agent, "wrapped", dissent)
+
+    def broken(stats, style=card.DEFAULT_STYLE):
+        raise OSError("cannot open font")
+
+    monkeypatch.setattr(card, "render", broken)
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "<b>Agreed Wrapped</b>\nI dissent."
+
+
+async def test_wrapped_with_an_empty_watchlist_says_so(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 1, "/wrapped")
+    assert tg.photos == [] and tg.to(1)[-1] == "You're not watching anything yet, so there is no year to wrap up. Try /watch spotify."
 
 
 # --- Asking about terms ---------------------------------------------------------------------------
@@ -845,7 +1034,7 @@ async def test_statement_is_not_sent_to_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "my password is hunter2")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons(conn)
     assert asked == []
 
 
@@ -877,7 +1066,7 @@ async def test_greeting_gets_pointer_not_ask(conn, tg, monkeypatch):
     asked = fake_ask(monkeypatch)
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "thanks")
-    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.HELP_BUTTONS
+    assert tg.to(2)[-1] == bot.POINTER and tg.last(2)["buttons"] == bot.help_buttons(conn)
     assert asked == []
 
 
@@ -1322,3 +1511,382 @@ async def test_census_drop_after_a_short_publish_withdraws_what_was_published(co
     assert summary.failed == ["Spotify (terms)"]
     await bot.handle(conn, cl, tg, Incoming(chat_id=1, name="Owner", text="/census drop spotify.com"))
     assert withdrawn == ["arbitration"] and census.status(conn).services == 0
+
+
+def test_services_on_country_code_and_shared_hosts_get_their_own_name():
+    assert [bot._name_for(h) for h in ("www.amazon.co.uk", "acme.netlify.app", "www.youtube.com")] == ["Amazon", "Acme", "Youtube"]
+
+
+def onboarding(monkeypatch, conn):
+    """/watch <name> finds https://<name>.test/terms and 'onboards' it by storing one version."""
+    async def find(query, cl=None, client=None):
+        return f"https://{query}.test/terms"
+
+    async def subscribe(conn_, cl_, user, name, url, on_stage=None):
+        svc = watch(conn, user, name, url)
+        conn.execute("INSERT OR IGNORE INTO snapshots (service_id, taken_at, origin, sha, text) VALUES (?, ?, 'live', ?, 't')",
+                     (svc.id, db.now(), name))
+        return svc, []
+
+    monkeypatch.setattr(bot, "find_terms_url", find)
+    monkeypatch.setattr(agent, "subscribe", subscribe)
+
+
+async def test_new_services_are_limited_but_watched_ones_stay_instant(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "NEW_SERVICES_PER_DAY", 1)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 3, "/start join-code")
+    await say(conn, tg, 2, "/watch alpha")
+    await say(conn, tg, 2, "/watch beta")
+    assert tg.to(2)[-1] == ("That's today's limit of 1 new services on this shared bot. Services someone already watches "
+                            "are still instant. The limit resets at midnight UTC.")
+    await say(conn, tg, 3, "/watch alpha")      # already onboarded: not counted
+    await say(conn, tg, 3, "/watch gamma")      # so this is member 3's first new one
+    assert sorted(s.name for s in agent.services_for(conn, users.by_chat(conn, 3).id)) == ["Alpha", "Gamma"]
+    for name in ("delta", "epsilon"):            # the owner is not limited
+        await say(conn, tg, 1, f"/watch {name}")
+    assert len(agent.services_for(conn, users.owner(conn).id)) == 2
+
+
+async def test_checks_and_questions_are_limited_per_day(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "CHECKS_PER_DAY", 1)
+    monkeypatch.setattr(quota, "QUESTIONS_PER_DAY", 1)
+    checked, asked = [], []
+
+    async def check_url(cl, url, on_stage=None, *, conn=None, user=None):
+        checked.append(url)
+        return Outgoing(text="card")
+
+    async def answer(conn_, cl_, user, question, on_stage=None):
+        asked.append(question)
+        return SimpleNamespace(outcome="answered", html="answer", service=None)
+
+    monkeypatch.setattr(agent, "check_url", check_url)
+    monkeypatch.setattr(bot.ask, "answer", answer)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    for _ in range(2):
+        await say(conn, tg, 2, "https://acme.test/terms")
+    assert len(checked) == 1 and tg.to(2)[-1] == "That's today's limit of 1 documents and links on this shared bot. It resets at midnight UTC."
+    for _ in range(2):
+        await say(conn, tg, 2, "/ask can they raise my price?")
+    assert len(asked) == 1 and tg.to(2)[-1] == "That's today's limit of 1 questions on this shared bot. It resets at midnight UTC."
+
+
+async def test_a_full_bot_says_so_to_a_newcomer(conn, tg, monkeypatch):
+    monkeypatch.setattr(users, "MAX_MEMBERS", 2)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 3, "/start join-code")
+    assert tg.to(3) == ["This Fine Print bot is full. Ask the person who runs it for a spot."] and users.by_chat(conn, 3) is None
+
+
+MESSAGES_NOTICE = "That's today's limit of 2 messages on this shared bot. It resets at midnight UTC."
+
+
+async def test_a_member_past_the_daily_message_ceiling_is_told_once_then_ignored(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 2)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")   # not a member yet: not counted
+    member = users.by_chat(conn, 2)
+    await say(conn, tg, 2, "/help")
+    await say(conn, tg, 2, "/list")
+    sent, calls = len(tg.to(2)), len(tg.calls)
+    await say(conn, tg, 2, "/watch alpha")       # the third message: only the notice
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    await say(conn, tg, 2, "/watch beta")        # after the notice: no reply at all
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    assert [c for c in tg.calls[calls:] if c[0] in ("draft", "react", "typing")] == []   # no progress bubble
+    await tap(conn, tg, 2, bot.taps.build("w", "gamma"))
+    assert MESSAGES_NOTICE in answers(tg) and tg.to(2)[sent:] == [MESSAGES_NOTICE]
+    assert agent.services_for(conn, member.id) == []
+    owner_sent = len(tg.to(1))
+    for _ in range(4):                           # the owner is never counted
+        await say(conn, tg, 1, "/list")
+    assert len(tg.to(1)) == owner_sent + 4
+
+
+CL = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+
+
+def showcase(monkeypatch, name="Spotify"):
+    custom = Settings(_env_file=None, showcase_service=name)
+    monkeypatch.setattr(bot, "settings", custom)
+    monkeypatch.setattr(agent, "settings", custom)
+
+
+def real_company(conn, opt_outs=(0.9, 0.1), name="Spotify", url="https://www.spotify.com/legal/end-user-agreement/"):
+    """Spotify with two material changes: 'Dispute resolution' in March, then 'Pricing' in June."""
+    svc = agent.add_service(conn, name, url)
+    conn.execute("INSERT INTO snapshots (service_id, taken_at, origin, sha, text) VALUES (?, ?, 'ota', 'a', 't')", (svc.id, db.now()))
+    snap = conn.execute("SELECT id FROM snapshots WHERE service_id = ?", (svc.id,)).fetchone()["id"]
+    for heading, opt_out, at in (("Dispute resolution", opt_outs[0], "2026-03-03T00:00:00+00:00"),
+                                 ("Pricing", opt_outs[1], "2026-06-01T00:00:00+00:00")):
+        conn.execute(
+            "INSERT INTO changes (service_id, from_snap, to_snap, detected_at, effective_at, heading, kind, before_text, after_text,"
+            " material, category, opt_out, severity, favours, summary) VALUES (?, ?, ?, ?, ?, ?, 'modified', 'x', 'y', 0.9, 'arbitration', ?, 2.7, 'company', 's')",
+            (svc.id, snap, snap, at, at, heading, opt_out))
+    return svc
+
+
+def demo_tap():
+    return Incoming(chat_id=1, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5)
+
+
+async def test_the_showcase_button_appears_only_when_a_service_is_named(conn, tg, monkeypatch):
+    real_company(conn)   # adopted by the owner when the bot is claimed
+    showcase(monkeypatch, "")
+    assert bot.help_buttons(conn)[0][0][0] != "🎬 See a real alert"
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    assert bot.help_buttons(conn)[0] == [("🎬 See a real alert", "v1:h:demo")]
+    await say(conn, tg, 2, "/start join-code")
+    assert "Three things to try:" in tg.to(2)[0] and tg.last(2)["buttons"][0] == [("🎬 See a real alert", "v1:h:demo")]
+
+
+async def test_see_a_real_alert_opens_the_newest_change_that_offers_an_opt_out(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    svc = real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    intro, card = tg.messages[-2], tg.messages[-1]
+    assert intro["text"].startswith("This is a real change <b>Spotify</b> made to its terms on 03 Mar 2026.")
+    assert "<i>Dispute resolution</i>" in card["text"]
+    assert "✉️ Review & Draft Opt-Out" in [label for row in card["buttons"] for label, _ in row]
+    assert [s.id for s in agent.services_for(conn, users.owner(conn).id)] == [svc.id]
+
+
+async def test_see_a_real_alert_falls_back_to_the_newest_material_change(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn, opt_outs=(0.1, 0.1))
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert "on 01 Jun 2026." in tg.messages[-2]["text"] and "<i>Pricing</i>" in tg.messages[-1]["text"]
+
+
+async def test_see_a_real_alert_with_nothing_to_show(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert tg.to(1)[-1] == "There is no alert to show on this bot yet. Try /watch spotify to start your own list."
+
+
+async def test_the_welcome_offers_two_things_to_try_without_a_showcase(conn, tg, monkeypatch):
+    showcase(monkeypatch, name="")
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    assert "Two things to try:" in tg.to(2)[0] and "See a real alert" not in tg.to(2)[0]
+    assert "<i>/watch spotify</i>" in tg.to(2)[0]
+
+
+async def test_see_a_real_alert_watches_the_service_once_and_matches_its_name_ignoring_case(conn, tg, monkeypatch):
+    showcase(monkeypatch, name="sPOTIFY")
+    svc = real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")   # the owner adopts Spotify, so a newcomer is chat 2
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    assert agent.services_for(conn, member.id) == []
+    for _ in range(2):
+        await bot.handle(conn, CL, tg, Incoming(chat_id=2, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5))
+    first_intro, first_card, intro, card = tg.to(2)[-4:]
+    assert (intro, card) == (first_intro, first_card) and "<i>Dispute resolution</i>" in card
+    assert [s.id for s in agent.services_for(conn, member.id)] == [svc.id]
+    assert not quota.exhausted(conn, member, "new_service", 1)   # costs none of today's new services
+
+
+def member_tap(chat=2):
+    return Incoming(chat_id=chat, kind="tap", data="v1:h:demo", callback_id="cb", message_id=5)
+
+
+async def test_see_a_real_alert_never_shows_a_look_alike_the_owner_does_not_watch(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    await say(conn, tg, 1, "/start owner-code")
+    for chat in (2, 3):
+        await say(conn, tg, chat, "/start join-code")
+    fake = real_company(conn, name="Spotify", url="https://spotify.pages.dev/terms")   # first, so it keeps the name
+    for chat in (2, 3):
+        watch(conn, users.by_chat(conn, chat), url=fake.terms_url)
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[-1] == bot.NO_SHOWCASE   # the owner watches no Spotify
+    real = real_company(conn, name="Spotify", url="https://www.spotify.com/legal/end-user-agreement/")
+    conn.execute("UPDATE services SET name = 'SPOTIFY' WHERE id = ?", (real.id,))   # same name, ignoring case
+    watch(conn, users.owner(conn), url=real.terms_url)
+    found = agent.showcase_change(conn)
+    assert found is not None and found[0].id == real.id
+    await bot.handle(conn, CL, tg, member_tap(3))
+    assert "<b>SPOTIFY</b>" in tg.to(3)[-2]
+
+
+async def test_the_intro_says_the_service_was_added_to_the_watchlist(conn, tg, monkeypatch):
+    showcase(monkeypatch, "Tom & Jerry")
+    real_company(conn, name="Tom & Jerry", url="https://tomandjerry.test/terms")   # adopted by the owner
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[-2] == (
+        "This is a real change <b>Tom &amp; Jerry</b> made to its terms on 03 Mar 2026. Every button below is real, "
+        "and nothing is ever sent without your tap.\n"
+        "I've added <b>Tom &amp; Jerry</b> to your watchlist so you'll hear when it changes again; "
+        "tap Unwatch on the card to undo that."
+    )
+
+
+async def test_a_second_tap_for_the_same_change_calls_no_provider(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    calls = fake_benchmark_providers(monkeypatch, peers=True)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"]
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"]
+    assert "<i>Dispute resolution</i>" in tg.to(1)[-1] and "📊 More severe than 80%" in tg.to(1)[-1]
+
+
+async def test_a_showcase_tap_with_no_comparison_asks_again_on_the_next_tap(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    calls = fake_benchmark_providers(monkeypatch, peers=False)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark"] and bot.SHOWCASE_BENCHMARKS == {}
+    await bot.handle(conn, cl, tg, demo_tap())
+    assert calls == ["embed", "severity", "benchmark", "severity", "benchmark"]  # the embedding stays cached
+    assert "<i>Dispute resolution</i>" in tg.to(1)[-1]
+
+
+async def test_a_card_that_cannot_be_built_subscribes_nobody_and_counts_an_error(conn, tg, monkeypatch):
+    from tests.test_metrics import counts
+
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    sent = len(tg.to(2))
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(agent, "report_for", broken)
+    await bot.handle(conn, CL, tg, member_tap())
+    assert tg.to(2)[sent:] == ["I couldn't open that alert just now. Try again in a moment."]
+    assert agent.services_for(conn, member.id) == []
+    assert counts(conn, "tap") == {("help", "error"): 1}
+
+
+async def test_the_welcome_says_what_the_bot_does_before_the_things_to_try(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    welcome = tg.to(2)[0]
+    assert welcome.index("Fine Print</b>, Someone!") < welcome.index("I read the terms you agree to") \
+        < welcome.index("Three things to try:") < welcome.index("Documents, links and questions")
+
+
+async def test_a_showcase_that_fails_after_the_tap_is_answered_says_so_plainly(conn, tg, monkeypatch, caplog):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("secret <details>")
+
+    monkeypatch.setattr(agent, "report_for", broken)
+    await bot.handle(conn, CL, tg, demo_tap())
+    assert tg.to(1)[-1] == "I couldn't open that alert just now. Try again in a moment."
+    assert not any("secret" in t for t in tg.to(1))
+    assert "RuntimeError" in caplog.text and "secret" not in caplog.text
+
+
+async def test_the_redline_tap_runs_inside_a_working_bubble(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    user_id = conn.execute("SELECT id FROM users WHERE chat_id = 1").fetchone()[0]
+    ref = "A" * 22
+    bot.advocate.CONTRACTS.put(user_id, object(), 1, key=ref)  # a contract is held, and
+    monkeypatch.setattr(bot.advocate, "advocate_ready", lambda cl: True)  # a worker is configured
+
+    async def fake_kit(conn_, cl_, tg_, user, ref, tone, on_stage=None, before_sending=None):
+        on_stage("⚖️ The other side's counsel is reading the contract…")
+        await asyncio.sleep(0)
+        return "ok"
+
+    monkeypatch.setattr(bot.advocate, "redline_kit", fake_kit)
+    try:
+        await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{ref}:b", message_id=5))
+    finally:
+        bot.advocate.CONTRACTS.pop(user_id, ref)
+    assert ("draft", 1, "⚖️ The other side's counsel is reading the contract…") in tg.calls
+
+
+async def test_the_redline_tap_with_nothing_held_sends_no_draft(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
+    assert tg.called("draft") == [] and (1, bot.advocate.CONTRACT_GONE) in tg.sent
+
+
+SHOWCASE_BUTTON = ("🎬 See a real alert", "v1:h:demo")
+
+
+def all_buttons(message):
+    return [b for row in message["buttons"] or [] for b in row]
+
+
+async def test_a_showcase_with_nothing_to_show_hides_its_button_and_warns_only_the_owner(conn, tg, monkeypatch):
+    showcase(monkeypatch, "Spotfy")   # a typo: no service the owner watches has that name
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    welcome, help_ = tg.messages[-2], tg.messages[-1]
+    assert "Two things to try:" in welcome["text"] and "See a real alert" not in welcome["text"]
+    assert SHOWCASE_BUTTON not in all_buttons(help_)
+    await say(conn, tg, 2, "/help")
+    assert SHOWCASE_BUTTON not in all_buttons(tg.last(2)) and "FP_SHOWCASE_SERVICE" not in tg.to(2)[-1]
+    await say(conn, tg, 1, "/help")
+    assert SHOWCASE_BUTTON not in all_buttons(tg.last(1))
+    assert tg.to(1)[-1].endswith(
+        "\n\n⚠️ FP_SHOWCASE_SERVICE is “Spotfy”, but I have no change of a service you watch by that name to show, "
+        "so the “See a real alert” button is hidden.")
+
+
+async def test_the_owners_warning_escapes_the_showcase_name(conn, tg, monkeypatch):
+    showcase(monkeypatch, "<b>Tom & Jerry</b>")
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 1, "/help")
+    assert "“&lt;b&gt;Tom &amp; Jerry&lt;/b&gt;”" in tg.to(1)[-1]
+
+
+async def test_a_showcase_with_something_to_show_has_its_button_for_everyone(conn, tg, monkeypatch):
+    showcase(monkeypatch)
+    real_company(conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    welcome, help_ = tg.messages[-2], tg.messages[-1]
+    assert "Three things to try:" in welcome["text"] and all_buttons(help_)[0] == SHOWCASE_BUTTON
+    for chat in (1, 2):
+        await say(conn, tg, chat, "/help")
+        assert all_buttons(tg.last(chat))[0] == SHOWCASE_BUTTON and "FP_SHOWCASE_SERVICE" not in tg.to(chat)[-1]
+
+
+async def test_a_pre_answered_tap_refused_at_the_ceiling_is_told_in_the_chat_once(conn, tg, monkeypatch):
+    monkeypatch.setattr(quota, "MESSAGES_PER_DAY", 2)
+    onboarding(monkeypatch, conn)
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    member = users.by_chat(conn, 2)
+    await say(conn, tg, 2, "/help")
+    await say(conn, tg, 2, "/list")
+    sent = len(tg.to(2))
+    slow = Incoming(chat_id=2, kind="tap", data=bot.taps.build("w", "gamma"), callback_id=None, message_id=5)
+    await bot.handle(conn, None, tg, slow)   # main.py answered "On it…" and dropped its buttons already
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and agent.services_for(conn, member.id) == []
+    await bot.handle(conn, None, tg, slow)
+    await say(conn, tg, 2, "/watch beta")
+    assert tg.to(2)[sent:] == [MESSAGES_NOTICE] and tg.called("answer") == []
