@@ -19,10 +19,12 @@ from app import (
     ask,
     card,
     feedback,
+    inspector,
     judge,
     ledger,
     mail,
     metrics,
+    notify,
     playbooks,
     progress,
     taps,
@@ -226,6 +228,8 @@ async def _watch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User
             name = _name_for(urlparse(url).hostname or arg)
             svc, reports = await agent.subscribe(conn, cl, user, name, url, on_stage=w.stage)
             buttons = [[agent.unwatch_button(svc)]]
+            if reports:
+                buttons.insert(0, [("🔎 Open a change", taps.build("cl", str(svc.id)))])
             watching = f"Watching <b>{esc(svc.name)}</b> — {esc(url)}\n{agent.documents_line(conn, svc)}"
             messages: list[str | Outgoing]
             if not reports:
@@ -402,6 +406,7 @@ async def _jurisdiction(conn: sqlite3.Connection, tg: Telegram, user: User, arg:
 
 PRIVATE_TAP = "This is a private Fine Print bot. Ask the operator for a join link."
 STALE_TAP = "That button no longer works."
+TAP_FAILED = "Something went wrong. Please try again."
 
 
 class _Tap:
@@ -410,11 +415,13 @@ class _Tap:
     def __init__(self, tg: Telegram, msg: Incoming) -> None:
         self.tg, self.msg = tg, msg
         self.answered = msg.callback_id is None  # a slow tap is answered before it queues
+        self.answered_here = False  # this handler answered it (a slow tap's early answer is not counted)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         if self.answered:
             return
         self.answered = True
+        self.answered_here = True
         try:
             await self.tg.answer_callback(self.msg.callback_id or "", text, alert)
         except Exception as exc:  # noqa: BLE001 — an expired callback must not fail the tap's work
@@ -478,9 +485,15 @@ async def handle_tap(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: I
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         log.error("handling tap failed: %s", redact(f"{type(exc).__name__}: {exc}"))
-        await t.answer("Something went wrong. Please try again.")
+        answered_before = t.answered_here  # its toast ("Opening…") is gone, and promised more
+        await t.answer(TAP_FAILED)
         if tap and tap.action in taps.SLOW:  # its "On it…" toast is gone; say so in the chat
             await tg.send(msg.chat_id, f"Something went wrong: {esc(redact(str(exc))[:300])}")
+        elif answered_before:
+            try:
+                await tg.send(msg.chat_id, TAP_FAILED)
+            except Exception as send_exc:  # noqa: BLE001 — the failure is logged above either way
+                log.info("telling the member a tap failed failed: %s", type(send_exc).__name__)
     finally:
         await t.answer()
         if user is not None:
@@ -569,10 +582,37 @@ async def _dispatch(conn: sqlite3.Connection, cl: Clients, tg: Telegram, t: _Tap
         case taps.Tap("rt", ref, tone):
             await t.answer("On it…")
             await t.drop_buttons()
-            if advocate.CONTRACTS.get(user.id, ref) is not None and advocate.advocate_ready(cl):
-                await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
-                                            "This can take a minute or two.")
-            await advocate.redline_kit(conn, cl, tg, user, ref, tone)
+            if advocate.CONTRACTS.get(user.id, ref) is None or not advocate.advocate_ready(cl):
+                await advocate.redline_kit(conn, cl, tg, user, ref, tone)  # sends the refusal; no bubble
+                return
+            await tg.send(user.chat_id, f"Building your {advocate.TONE_LABELS[tone]} redline kit on the Advocate. "
+                                        "This can take a minute or two.")
+            async with progress.working(tg, user.chat_id, None) as w:
+                outcome = await advocate.redline_kit(conn, cl, tg, user, ref, tone, on_stage=w.stage, before_sending=w.quiet)
+                w.failed = outcome != "ok"
+        case taps.Tap("cd" | "ch" as action, change_id):
+            found = inspector.watched_change(conn, user, int(change_id))
+            if found is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            show = inspector.diff_message if action == "cd" else inspector.how_checked
+            await tg.send(user.chat_id, show(conn, *found))
+        case taps.Tap("co", change_id):
+            if inspector.watched_change(conn, user, int(change_id)) is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer("Opening…")
+            card = await inspector.full_card(conn, cl, user, int(change_id))
+            if card is not None:  # None only if the member unwatched in the meantime
+                await notify.send_outgoing(conn, tg, user.chat_id, card)
+        case taps.Tap("cl", service_id):
+            listing = inspector.change_list(conn, user, int(service_id))
+            if listing is None:
+                await t.answer(STALE_TAP)
+                return
+            await t.answer()
+            await notify.send_outgoing(conn, tg, user.chat_id, listing)
         case _:
             await t.answer(STALE_TAP)
 

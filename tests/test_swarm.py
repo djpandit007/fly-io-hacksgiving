@@ -448,3 +448,48 @@ def test_events_after_pages_by_id(conn):
     rest = swarm.events_after(conn, first[-1].id)
     assert [e.event for e in rest] == ["checkpoint_restore"] and rest[0].duration_ms == 12
     assert [e.event for e in swarm.recent_events(conn, 2)] == ["run", "checkpoint_restore"]
+
+
+# --- Narration ------------------------------------------------------------------------------------
+
+OK_CRAWL = {"ok": True, "final_url": URL, "html": LONG_HTML, "text": "t", "sha256": "0" * 64}
+REWIND = "⏪ Rewinding the Scout to its clean checkpoint…"
+
+
+@respx.mock
+async def test_scout_job_narrates_its_steps(conn, public_dns):
+    mock_api(httpx.Response(200, content=framed(OK_CRAWL)))
+    stages = []
+    sw = make(conn)
+    await sw.scout(URL, on_stage=stages.append)
+    await sw.aclose()
+    assert stages == ["🔒 Locking the Scout's network to acme.test…", "🌐 Reading the page in a quarantined browser…", REWIND]
+
+
+@respx.mock
+async def test_a_stage_callback_that_raises_never_fails_the_job(conn, public_dns):
+    mock_api(httpx.Response(200, content=framed(OK_CRAWL)))
+
+    def boom(text):
+        raise RuntimeError("telegram is down")
+
+    sw = make(conn)
+    assert (await sw.scout(URL, on_stage=boom)).ok
+    await sw.aclose()
+
+
+@respx.mock
+async def test_the_rewind_is_narrated_even_when_the_job_fails(conn, public_dns):
+    mock_api(httpx.ConnectError("down"))
+    stages = []
+    sw = make(conn)
+    with pytest.raises(httpx.ConnectError):
+        await sw.scout(URL, on_stage=stages.append)
+    await sw.aclose()
+    assert stages[-1] == REWIND
+
+
+def test_stage_wording():
+    assert swarm.lock_stage("advocate", ["api.sprites.dev"]) == "🔒 Locking the Advocate's network to its connectors only…"
+    assert swarm.lock_stage("advocate", []) == "🔒 Closing the Advocate's network…"
+    assert swarm.restore_stage("advocate") == "⏪ Rewinding the Advocate to its clean checkpoint…"

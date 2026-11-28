@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import html
 import re
 from typing import Literal
 
@@ -282,6 +283,46 @@ def redline(before: str, after: str) -> str:
         if op in ("insert", "replace"):
             out.append("{+" + " ".join(b[j1:j2]) + "+}")
     return " ".join(out)
+
+
+_MARKS = {"equal": ("", ""), "delete": ("<s>", "</s>"), "insert": ("<b>", "</b>")}
+_CUT = " …"
+
+
+def redline_html(before: str, after: str, limit: int = 3200) -> str:
+    """The redline as Telegram HTML: removed words struck through, added words bold, every word escaped.
+
+    At most `limit` characters in all (tags included). A cut redline ends with " …": inside the run it
+    cut, which is then closed, or after the last whole run when the cut falls on a run's first word, so
+    the markup always balances. Each word is kept only if that ending still fits after it, and a closed
+    run leaves room for " …" too."""
+    a, b = _words(before), _words(after)
+    runs: list[tuple[str, list[str]]] = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
+        if op == "equal":
+            seg = a[i1:i2]
+            runs.append(("equal", seg if len(seg) <= 12 else seg[:5] + ["…"] + seg[-5:]))
+        if op in ("delete", "replace"):
+            runs.append(("delete", a[i1:i2]))
+        if op in ("insert", "replace"):
+            runs.append(("insert", b[j1:j2]))
+    out = ""
+    for kind, words in runs:
+        start, end = _MARKS[kind]
+        head = (" " if out else "") + start
+        body: list[str] = []
+        size = 0
+        for word in words:
+            escaped = html.escape(word)
+            grown = size + (1 if body else 0) + len(escaped)
+            if len(out) + len(head) + grown + len(_CUT) + len(end) > limit:
+                if not body:  # no empty tags: end after the last whole run
+                    return out + _CUT if out else _CUT.strip()
+                return out + head + " ".join(body) + _CUT + end
+            body.append(escaped)
+            size = grown
+        out += head + " ".join(body) + end
+    return out
 
 
 _DAYS = re.compile(r"\bwithin\s+(\w+)\s*(?:\(\d+\)\s*)?(calendar\s+|business\s+)?days?\b", re.IGNORECASE)

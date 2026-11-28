@@ -214,7 +214,7 @@ Exact copy:
 | answers | `• Would you want to know? yes, 91% sure` (`no, 80% sure` below 0.5) · `• About: arbitration` · `• Favours: the company` / `you` / `neither side` · `• How much it matters: Major (2.6 of 3)` · `• A way to opt out? yes, 88% sure` |
 | partial (only when `change.partial`) | `• Large change: only part of it was judged.` |
 | rule | `I alert when Jev is at least 70% sure a change matters.` (from `settings.material_threshold`) |
-| unjudged (replaces judge, answers and rule when `change.material is None`) | `This change was not judged: no judge was configured.` |
+| unjudged (replaces judge, answers and rule when `change.material is None`) | `This change was not judged: Jev gave no answer for it.` (true whether no judge was configured or the judge failed) |
 
   The Wayback capture address is `https://web.archive.org/web/{taken_at:%Y%m%d%H%M%S}/{page url}`, where the page URL is the changed document's URL (`service_documents.url` for the change's `document_id`, else `svc.terms_url`). Escape it for an attribute (`html.escape(…, quote=True)`). Dates use the snapshot's `taken_at`.
 
@@ -281,7 +281,7 @@ def test_how_checked_leaves_out_what_does_not_apply(conn):
     assert not any(line.startswith("Compared with") for line in lines) and "• Large change: only part of it was judged." in lines
     conn.execute("UPDATE changes SET material = NULL, category = NULL WHERE id = ?", (change.id,))
     [unjudged] = db.rows(db.Change, conn.execute("SELECT * FROM changes"))
-    assert inspector.how_checked(conn, unjudged, svc).splitlines()[-1] == "This change was not judged: no judge was configured."
+    assert inspector.how_checked(conn, unjudged, svc).splitlines()[-1] == "This change was not judged: Jev gave no answer for it."
 
 
 def test_diff_message_escapes_the_heading(conn):
@@ -416,7 +416,7 @@ git commit -m "Let a watcher open any past change as a full card"
 
 **Interfaces:**
 - Consumes: `Swarm.run_job(on_stage=)` (Task 1), `progress.working`.
-- Produces: `advocate.redline_kit(conn, cl, tg, user, ref, tone_code, on_stage: Stage = no_stage) -> str` and `_passes(cl, entry, tone, on_stage: Stage = no_stage)`; all three `run_job` calls receive `on_stage`.
+- Produces: `advocate.redline_kit(conn, cl, tg, user, ref, tone_code, on_stage: Stage = no_stage) -> str` and `_passes(cl, entry, tone, on_stage: Stage = no_stage)`; all three `run_job` calls receive `on_stage`. `progress.Working.quiet()` stops the bubble's refreshes and any pending stage line; `redline_kit` also takes `before_sending: Callable[[], None]` (default: does nothing) and calls it once before the first message it sends on any path.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -453,7 +453,7 @@ Expected: FAIL (`fake_kit` is called without `on_stage`, so `on_stage(...)` rais
 
 - [ ] **Step 3: Implement**
 
-Thread `on_stage` through `redline_kit` and `_passes`. In the `rt` arm, wrap the call in `async with progress.working(tg, user.chat_id, None) as w:` and set `w.failed = outcome != "ok"`. The kit's own messages are sent from inside the bubble; that is acceptable here because the function returns right after them.
+Thread `on_stage` through `redline_kit` and `_passes`. In the `rt` arm, when the kit is going to start (the same check that gates the "Building…" message), wrap the call in `async with progress.working(tg, user.chat_id, None) as w:`, pass `before_sending=w.quiet`, and set `w.failed = outcome != "ok"`. The kit sends its own messages from inside the bubble, so the bubble must fall silent before the first of them, or a refresh can redraw a stale stage line under the delivered kit. When the kit is not going to start, no bubble opens and the member sees only the refusal.
 
 - [ ] **Step 4: Run the whole suite**
 

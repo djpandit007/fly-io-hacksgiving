@@ -1,4 +1,14 @@
-from app.watch import diff, html_to_markdown, normalise, opt_out_days, redline, sections
+import random
+
+from app.watch import (
+    diff,
+    html_to_markdown,
+    normalise,
+    opt_out_days,
+    redline,
+    redline_html,
+    sections,
+)
 
 OLD_HTML = """
 <html><body><nav>Home | Login</nav><main>
@@ -70,6 +80,39 @@ def test_sections_preamble_without_heading():
 def test_redline_marks_insertions():
     out = redline("Fees are billed monthly.", "Fees are billed monthly. Plans renew automatically.")
     assert "{+" in out and "renew automatically." in out
+
+
+def test_redline_html_marks_escapes_and_balances():
+    out = redline_html("Disputes go to <court> in Delaware.", "Disputes go to arbitration & only arbitration in Delaware.")
+    assert "<s>&lt;court&gt;</s>" in out and "<b>arbitration &amp; only arbitration</b>" in out
+    assert out.count("<s>") == out.count("</s>") and out.count("<b>") == out.count("</b>")
+
+
+def test_redline_html_cuts_a_huge_change_cleanly():
+    out = redline_html("", "word " * 30_000, limit=3200)
+    assert out.endswith(" …</b>") and len(out) < 3300 and out.count("<b>") == out.count("</b>") == 1
+
+
+def balanced(out):
+    return out.count("<s>") == out.count("</s>") and out.count("<b>") == out.count("</b>")
+
+
+def test_redline_html_stays_within_its_limit_when_a_new_run_is_cut():
+    before = "bb && bb ccc ccc dddd ccc && ccc bb dddd dddd"
+    after = "< && a a && && && < bb bb ccc < bb && dddd a < dddd < dddd dddd ccc < &&"
+    out = redline_html(before, after, limit=113)
+    assert len(out) <= 113 and balanced(out) and out.endswith(" …")
+
+
+def test_redline_html_never_exceeds_its_limit():
+    rng = random.Random(2026)
+    words = ["<", "&&", "a", "bb", "ccc", "dddd"]
+    for _ in range(3000):
+        before = " ".join(rng.choice(words) for _ in range(rng.randint(0, 30)))
+        after = " ".join(rng.choice(words) for _ in range(rng.randint(0, 30)))
+        limit = rng.randint(20, 160)
+        out = redline_html(before, after, limit)
+        assert len(out) <= limit and balanced(out), (before, after, limit)
 
 
 def test_opt_out_days():

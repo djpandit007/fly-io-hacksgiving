@@ -1,14 +1,16 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 import respx
 
-from app import agent, bot, card, db, ledger, users
+from app import agent, bot, card, db, inspector, ledger, users
 from app.outgoing import Outgoing
 from app.telegram import Incoming
+from tests.test_inspector import seed
 
 
 class FakeTelegram:
@@ -351,6 +353,100 @@ def answers(tg):
     return [c[2] for c in tg.called("answer")]
 
 
+async def test_a_watcher_opens_the_diff_and_a_stranger_gets_nothing(conn, tg):
+    a, b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>What changed in Acme")
+    await tap(conn, tg, a.chat_id, f"v1:ch:{change.id}")
+    assert tg.to(a.chat_id)[-1].startswith("<b>🔬 How I checked this</b>")
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:cd:{change.id}")
+    await tap(conn, tg, b.chat_id, f"v1:ch:{change.id}")
+    assert len(tg.sent) == before and [c[2] for c in tg.called("answer")][-2:] == [bot.STALE_TAP] * 2
+
+
+async def test_a_watcher_opens_a_past_change_and_its_list_and_a_stranger_gets_nothing(conn, tg):
+    from types import SimpleNamespace
+
+    a, b, svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=None, ai=None, swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert tg.to(a.chat_id)[-1].startswith("<b>Acme</b> changed") and answers(tg)[-1] == "Opening…"
+    day = datetime.now(UTC) - timedelta(days=2)  # inside the list's 365-day window
+    conn.execute("UPDATE changes SET effective_at = ? WHERE id = ?", (day.isoformat(), change.id))
+    await tap(conn, tg, a.chat_id, f"v1:cl:{svc.id}")
+    listing = tg.last(a.chat_id)
+    assert listing["text"] == "<b>Acme</b>: 1 material change in the past year. Tap one to open it."
+    assert listing["buttons"][0][0] == (f"{day:%d %b} · 3. Arbitration", f"v1:co:{change.id}")
+    before = len(tg.sent)
+    await tap(conn, tg, b.chat_id, f"v1:co:{change.id}", cl=cl)
+    await tap(conn, tg, b.chat_id, f"v1:cl:{svc.id}")
+    assert len(tg.sent) == before and answers(tg)[-2:] == [bot.STALE_TAP] * 2
+
+
+async def test_a_failed_open_after_opening_tells_the_member_in_the_chat(conn, tg, monkeypatch):
+    async def broken(conn_, cl, user, change_id):
+        raise RuntimeError("secret provider detail")
+
+    monkeypatch.setattr(inspector, "full_card", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}")
+    assert answers(tg) == ["Opening…"]
+    assert tg.to(a.chat_id) == ["Something went wrong. Please try again."]
+
+
+async def test_a_quick_tap_failing_before_it_answers_gets_only_the_callback_answer(conn, tg, monkeypatch):
+    def broken(conn_, user, change_id):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(inspector, "watched_change", broken)
+    a, _b, _svc, change = seed(conn)
+    await tap(conn, tg, a.chat_id, f"v1:cd:{change.id}")
+    assert answers(tg) == ["Something went wrong. Please try again."] and tg.to(a.chat_id) == []
+
+
+async def test_a_failed_slow_tap_arriving_answered_keeps_its_chat_message(conn, tg, monkeypatch):
+    async def broken(conn_, cl, tg_, user, arg, reply_to):
+        raise RuntimeError("discovery down")
+
+    monkeypatch.setattr(bot, "_watch", broken)
+    await say(conn, tg, 2, "/start join-code")
+    before = len(tg.to(2))
+    # main.py answers a slow tap ("On it…") and queues it without its callback id.
+    await bot.handle(conn, None, tg, Incoming(kind="tap", chat_id=2, data="v1:w:notion", callback_id=None))
+    assert tg.to(2)[before:] == ["Something went wrong: discovery down"] and answers(tg) == []
+
+
+async def test_a_second_open_of_the_same_change_makes_no_provider_call(conn, tg, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import benchmark, judge, memory
+
+    calls = []
+
+    async def embed(gw, text, kind, **kw):
+        calls.append("embed")
+        return [0.1, 0.2]
+
+    async def clause_severity(ai, texts):
+        calls.append("severity")
+        return [2.0]
+
+    async def benchmark_clause(gw, text, category, severity, **kw):
+        calls.append("benchmark")  # no peers found: the card goes out without a benchmark
+
+    monkeypatch.setattr(memory, "embed", embed)
+    monkeypatch.setattr(judge, "clause_severity", clause_severity)
+    monkeypatch.setattr(benchmark, "benchmark_clause", benchmark_clause)
+    a, _b, _svc, change = seed(conn)
+    cl = SimpleNamespace(pinecone=object(), ai=object(), swarm=None)
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    await tap(conn, tg, a.chat_id, f"v1:co:{change.id}", cl=cl)
+    assert calls == ["embed", "severity", "benchmark"]
+    assert [t.startswith("<b>Acme</b> changed") for t in tg.to(a.chat_id)] == [True, True]
+
+
 async def test_stranger_tap_gets_a_private_notice_and_nothing_else(conn, tg):
     await tap(conn, tg, 9, "v1:u:1")
     assert answers(tg) == [bot.PRIVATE_TAP] and tg.called("answer")[0][3] is True
@@ -635,7 +731,7 @@ async def test_watch_result_has_an_unwatch_button_on_its_last_message(conn, tg, 
     await bot.handle(conn, SimpleNamespace(ai=None), tg, Incoming(chat_id=2, text="/watch https://svc.test/terms"))
     sent = tg.messages[before:]
     assert len(sent) > 1 and all(m["buttons"] is None for m in sent[:-1])
-    assert sent[-1]["buttons"] == [[("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
+    assert sent[-1]["buttons"] == [[("🔎 Open a change", f"v1:cl:{svc.id}")], [("🗑 Unwatch Svc", f"v1:u:{svc.id}")]]
 
 
 # --- Explaining flags -----------------------------------------------------------------------------
@@ -1111,3 +1207,30 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "https://acme.test/terms")
     assert seen == [2]
+
+
+async def test_the_redline_tap_runs_inside_a_working_bubble(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    user_id = conn.execute("SELECT id FROM users WHERE chat_id = 1").fetchone()[0]
+    ref = "A" * 22
+    bot.advocate.CONTRACTS.put(user_id, object(), 1, key=ref)  # a contract is held, and
+    monkeypatch.setattr(bot.advocate, "advocate_ready", lambda cl: True)  # a worker is configured
+
+    async def fake_kit(conn_, cl_, tg_, user, ref, tone, on_stage=None, before_sending=None):
+        on_stage("⚖️ The other side's counsel is reading the contract…")
+        await asyncio.sleep(0)
+        return "ok"
+
+    monkeypatch.setattr(bot.advocate, "redline_kit", fake_kit)
+    try:
+        await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{ref}:b", message_id=5))
+    finally:
+        bot.advocate.CONTRACTS.pop(user_id, ref)
+    assert ("draft", 1, "⚖️ The other side's counsel is reading the contract…") in tg.calls
+
+
+async def test_the_redline_tap_with_nothing_held_sends_no_draft(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    await bot.handle(conn, None, tg, Incoming(chat_id=1, kind="tap", data=f"v1:rt:{'A' * 22}:b", message_id=5))
+    assert tg.called("draft") == [] and (1, bot.advocate.CONTRACT_GONE) in tg.sent

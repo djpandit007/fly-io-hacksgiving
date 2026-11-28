@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -183,7 +184,7 @@ async def test_tick_fans_out_one_judgment_to_each_subscriber_only(conn, members,
     assert m["jev"].call_count == judged + 3
     assert set(result.deliveries) == {a.id, b.id} and c.id not in result.deliveries
     assert all("Acme" in msgs[0].text for msgs in result.deliveries.values())
-    assert all(msgs[0].buttons[0][0][0] == "🗑 Unwatch Acme" for msgs in result.deliveries.values())
+    assert all(msgs[0].buttons[-1][0][0] == "🗑 Unwatch Acme" for msgs in result.deliveries.values())
 
 
 @respx.mock
@@ -532,7 +533,19 @@ def test_alerts_are_rated_only_when_the_writer_wrote_them(conn):
     written = agent.alert(report(1), svc)
     raw = agent.alert(report(2).model_copy(update={"written": False}), svc)
     assert written.rate.kind == "alert" and raw.rate is None
-    assert raw.buttons == written.buttons == [[agent.unwatch_button(svc)]]
+    assert written.buttons == [*agent.inspector_rows(1), [agent.unwatch_button(svc)]]
+    assert raw.buttons == [*agent.inspector_rows(2), [agent.unwatch_button(svc)]]
+
+
+def test_alert_rows_are_inspector_then_opt_out_then_unwatch(conn):
+    svc = agent.add_service(conn, "Svc", "https://svc.test/terms")
+    r = report(7)
+    r = r.model_copy(update={"verdict": r.verdict.model_copy(update={"opt_out": 0.9})})
+    assert agent.alert(r, svc).buttons == [
+        [("🔍 What changed", "v1:cd:7"), ("🔬 How I checked", "v1:ch:7")],
+        [("✉️ Review & Draft Opt-Out", "v1:oc:7")],
+        [agent.unwatch_button(svc)],
+    ]
 
 
 @respx.mock
@@ -559,3 +572,60 @@ def test_shown_quote_drops_its_own_curly_quotes():
     from app.quotes import shown
 
     assert shown("“Binding arbitration applies.”") == "Binding arbitration applies"
+
+
+# --- Narration ------------------------------------------------------------------------------------
+
+LONG_OLD = OLD_HTML.replace("</main>", "<p>" + "This sentence pads the page. " * 40 + "</p></main>")
+
+
+class NarratingScout:
+    """A Scout that says one line and renders LONG_OLD."""
+
+    def available(self, role):
+        return True
+
+    async def scout(self, url, *, screenshot=False, extra_hosts=(), on_stage=None):
+        on_stage("🔒 Locking the Scout's network to acme.test…")
+        return agent.swarm.ScoutResult(ok=True, final_url=url, html=LONG_OLD, text="t", sha256="0" * 64)
+
+    async def aclose(self):
+        pass
+
+
+async def test_a_page_that_needs_the_scout_narrates_it(monkeypatch):
+    async def blocked(url, client=None):
+        raise httpx.ConnectError("bot wall")
+
+    monkeypatch.setattr(agent, "fetch", blocked)
+    cl = SimpleNamespace(swarm=NarratingScout(), exa=None, llama=None, ai=None, pinecone=None)
+    stages = []
+    page = await agent.page_text(cl, "https://acme.test/terms", on_stage=stages.append)
+    assert stages == ["🔒 Locking the Scout's network to acme.test…"] and len(page) >= 400
+
+
+async def test_link_checks_and_first_watches_pass_the_bubble_down(conn, members, monkeypatch):
+    seen = []
+
+    async def page(cl, url, **kw):
+        seen.append(kw.get("on_stage"))
+        return text(OLD_HTML)
+
+    async def nothing(*args, **kw):
+        return []
+
+    async def no_companions(terms_url, client=None):
+        return {}
+
+    async def no_grade(q, client=None):
+        return None
+
+    monkeypatch.setattr(agent, "page_text", page)
+    monkeypatch.setattr(agent, "backfill", nothing)
+    monkeypatch.setattr(agent.discover, "discover_companions", no_companions)
+    monkeypatch.setattr(agent.tosdr, "lookup", no_grade)
+    cl = SimpleNamespace(swarm=None, exa=None, llama=None, ai=None, pinecone=None)
+    bubble = [].append
+    await agent.check_url(cl, "https://acme.test/terms", on_stage=bubble)
+    await agent.subscribe(conn, cl, members[0], "Acme", "https://acme.test/terms", on_stage=bubble)
+    assert seen == [bubble, bubble]
