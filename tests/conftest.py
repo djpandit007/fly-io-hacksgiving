@@ -41,6 +41,16 @@ def _fresh_overview_cache():
 
 
 @pytest.fixture(autouse=True)
+def _no_census_run():
+    """Each test starts and ends with no census run going; the bot keeps the running task module-wide."""
+    from app import bot
+
+    bot.census_task = None
+    yield
+    bot.census_task = None
+
+
+@pytest.fixture(autouse=True)
 def _scout_crawls_the_url_as_given(monkeypatch):
     """No test follows real redirects before a Scout crawl; tests/test_swarm.py tests landing_url itself."""
     from app import swarm

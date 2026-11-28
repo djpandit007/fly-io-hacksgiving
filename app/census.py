@@ -428,8 +428,9 @@ def _located(rows: list[CensusRow]) -> list[CensusRow]:
 async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str, url: str,
                     summary: RunSummary) -> None:
     """Read, check, grade, store and publish one document. Its rows stay under the seed's own key even
-    when its text came from another page of the seed's site. A clause that is gone is withdrawn before
-    the new grades are saved; if it can't be, nothing is saved, so the next run tries again."""
+    when its text came from another page of the seed's site. With Pinecone, a clause that is gone is
+    withdrawn and every publishable clause is published before the new grades are saved; if either falls
+    short, nothing is saved, so the old sha stays and the next run grades and tries again."""
     found = await _locate(cl, seed, role, url)
     if found is None:
         summary.failed.append(f"{seed.name} ({role})")
@@ -447,10 +448,16 @@ async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str
             log.warning("census could not withdraw every %s clause that is gone", role)
             summary.failed.append(f"{seed.name} ({role})")
             return
+        publishable = sum(g.clause is not None and g.severity is not None and g.flag in playbooks.FLAG_CATEGORY
+                          for g in grades)
+        published = await publish(cl.pinecone, seed.name, domain, role, grades)
+        if published < publishable:
+            log.warning("census could not publish every %s clause", role)
+            summary.failed.append(f"{seed.name} ({role})")
+            return
+        summary.published += published
     save(conn, seed, role, url, digest, grades)
     summary.graded += 1
-    if cl.pinecone is not None:
-        summary.published += await publish(cl.pinecone, seed.name, domain, role, grades)
 
 
 async def run(conn: sqlite3.Connection, cl: Clients, seeds: Sequence[Seed], *,

@@ -137,3 +137,17 @@ async def test_slow_tap_drops_its_buttons_before_queueing_and_runs_once(tmp_path
     assert watched == ["notion"]
     assert [c[2] for c in tg.called("answer")] == ["On it…", "Already on it."]
     assert len(tg.called("edit")) == 1  # the bot doesn't try to remove them again
+
+
+async def test_shutdown_cancels_a_running_census():
+    import asyncio
+
+    from fastapi import FastAPI
+
+    from app import bot
+    from app.main import lifespan
+
+    async with lifespan(FastAPI()):
+        bot.census_task = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+    assert bot.census_task.cancelled()

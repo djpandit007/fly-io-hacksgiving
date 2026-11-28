@@ -538,4 +538,22 @@ async def test_a_gone_clause_is_withdrawn_before_the_save_and_the_publish(conn, 
     summary = await census.run(conn, CL, (seed,))
     old, new = census.sha(TERMS), census.sha(TERMS + "Changed.")
     assert (summary.graded, summary.published, summary.failed) == (1, 1, [])
-    assert order == [("unpublish", old), ("publish", new)]  # withdrawn before the save, published after it
+    assert order == [("unpublish", old), ("publish", old)]  # withdrawn, then published, before the save
+    assert census.graded_sha(conn, "acme.test", "terms") == new
+
+
+async def test_a_document_whose_clauses_were_not_all_published_is_not_saved(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+
+    async def short(gw, name, domain, role, grades):
+        return 0
+
+    monkeypatch.setattr(census, "publish", short)
+    first = await census.run(conn, CL, (seed,))
+    assert (first.graded, first.published, first.failed) == (0, 0, ["Acme (terms)"])
+    assert census.stored(conn, "acme.test") == []
+    stub_grading(monkeypatch)  # Pinecone is back
+    second = await census.run(conn, CL, (seed,))
+    assert (second.graded, second.unchanged, second.published, second.failed) == (1, 0, 1, [])

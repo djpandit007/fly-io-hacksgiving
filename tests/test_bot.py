@@ -1203,3 +1203,19 @@ async def test_census_drop_is_refused_while_a_run_is_going(conn, tg, monkeypatch
     assert census.status(conn).services == 1
     release.set()
     await bot.census_task
+
+
+async def test_a_cancelled_census_run_sends_nothing(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def endless(conn_, cl_, seeds, notify=None):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(census, "run", endless)
+    await say(conn, tg, 1, "/census run")
+    sent = len(tg.to(1))
+    await asyncio.sleep(0)  # the run has started
+    bot.census_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await bot.census_task
+    assert len(tg.to(1)) == sent
