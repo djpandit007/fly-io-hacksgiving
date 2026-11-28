@@ -78,9 +78,15 @@ def owner(conn: sqlite3.Connection) -> User | None:
 
 
 def _ensure_owner(conn: sqlite3.Connection, chat_id: int, name: str = "") -> User:
+    """The owner row for this chat, created or promoted if need be.
+
+    Adoption is a one-time migration: it runs when the owner row is first created or claimed, or while
+    the single-owner record is still there. A service that a member watches and then drops later is not
+    adopted, so it never joins the owner's watchlist (or becomes eligible as the showcase) by accident."""
     with transaction(conn):
         conn.execute("UPDATE users SET role = 'member' WHERE role = 'owner' AND chat_id IS NOT ?", (chat_id,))
         existing = by_chat(conn, chat_id)
+        migrate = existing is None or existing.role != "owner" or get_kv(conn, "owner_chat") is not None
         if existing:
             conn.execute("UPDATE users SET role = 'owner', status = 'active' WHERE id = ?", (existing.id,))
         else:
@@ -90,7 +96,8 @@ def _ensure_owner(conn: sqlite3.Connection, chat_id: int, name: str = "") -> Use
             )
     user = by_chat(conn, chat_id)
     assert user
-    adopt_legacy(conn, user)
+    if migrate:
+        adopt_legacy(conn, user)
     return user
 
 
@@ -118,20 +125,43 @@ def adopt_legacy(conn: sqlite3.Connection, owner_user: User) -> None:
 
 # --- Members -------------------------------------------------------------------------------------
 
+MAX_MEMBERS = 50  # active members, the owner included; an unconfirmed email join holds no seat
+FULL = "This Fine Print bot is full. Ask the person who runs it for a spot."
+MAX_PENDING_JOINS_PER_DAY = 20  # new unconfirmed email joins, each of which emails an unverified address
+
+
+def is_join_code(code: str) -> bool:
+    return _matches(code, settings.join_code.get_secret_value())
+
+
+def has_room(conn: sqlite3.Connection) -> bool:
+    """Whether someone new may join, or a pending member be made active."""
+    taken = conn.execute("SELECT COUNT(*) FROM users WHERE status = 'active'").fetchone()[0]
+    return taken < MAX_MEMBERS
+
+
 def join_member(
     conn: sqlite3.Connection, code: str, *, chat_id: int | None = None, email: str | None = None, name: str = ""
 ) -> User | None:
-    """Join with the join code by chat, or by (already trusted) email address. Idempotent."""
-    if not _matches(code, settings.join_code.get_secret_value()):
+    """Join with the join code by chat, or by (already trusted) email address. Idempotent.
+
+    None when the code is wrong, or when the bot is full and the member is new, pending or removed."""
+    if not is_join_code(code):
         return None
     if chat_id is None and not email:
         raise ValueError("a member needs a chat or an email address")
     email = email.strip().lower() if email else None
     existing = (by_chat(conn, chat_id) if chat_id is not None else None) or (by_email(conn, email) if email else None)
     if existing:
+        if existing.status != "active" and not has_room(conn):  # removed or pending: they need a seat
+            log.info("rejoin refused: the bot is full")
+            return None
         if existing.status != "active":
             conn.execute("UPDATE users SET status = 'active' WHERE id = ?", (existing.id,))
         return by_id(conn, existing.id)
+    if not has_room(conn):
+        log.info("join refused: the bot is full")
+        return None
     cur = conn.execute(
         "INSERT INTO users (chat_id, email, role, name, calendar_token, joined_at) VALUES (?, ?, 'member', ?, ?, ?)",
         (chat_id, email, name, _new_token(), now()),
@@ -179,7 +209,7 @@ RESEND_AFTER = timedelta(seconds=60)
 MAX_CODES_PER_USER_PER_DAY = 5
 MAX_CODES_PER_ADDRESS_PER_DAY = 3
 
-VerifyResult = Literal["ok", "wrong", "expired", "none", "too_many", "in_use", "locked"]
+VerifyResult = Literal["ok", "wrong", "expired", "none", "too_many", "in_use", "locked", "full"]
 
 
 class EmailInUse(Exception):
@@ -280,6 +310,8 @@ def verify_email(conn: sqlite3.Connection, user: User, code: str) -> VerifyResul
     if holder and holder.id != user.id:
         clear()
         return "in_use"
+    if fresh.status == "pending" and not has_room(conn):
+        return "full"  # stays pending with its code, which still works once a seat frees up
     address = fresh.email_pending
     conn.execute(
         "UPDATE users SET email = ?, email_pending = NULL, email_code_hash = NULL, email_code_expires = NULL, "
@@ -301,14 +333,24 @@ def pending_by_address(conn: sqlite3.Connection, address: str) -> User | None:
 def start_email_only_join(conn: sqlite3.Connection, code: str, address: str, name: str = "") -> str | None:
     """Join-code email from an unknown address: create a *pending* member and return a confirmation code
     to send to that address. The member becomes active only when a reply carries the code, which a
-    spoofer of the From address never sees. None if the join code is wrong; raises RateLimited."""
-    if not _matches(code, settings.join_code.get_secret_value()):
+    spoofer of the From address never sees. None if the join code is wrong or the bot is full; raises
+    RateLimited."""
+    if not is_join_code(code):
         return None
     address = address.strip().lower()
     if not EMAIL.match(address) or by_email(conn, address):
         return None
     user = pending_by_address(conn, address)
     if user is None:
+        if not has_room(conn):
+            log.info("email-only join refused: the bot is full")
+            return None
+        started = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE status = 'pending' AND joined_at > ?", (_since(timedelta(days=1)),)
+        ).fetchone()[0]
+        if started >= MAX_PENDING_JOINS_PER_DAY:
+            log.info("email-only join refused: enough unconfirmed joins today")
+            return None
         cur = conn.execute(
             "INSERT INTO users (chat_id, email, email_pending, role, name, calendar_token, joined_at, status) "
             "VALUES (NULL, NULL, ?, 'member', ?, ?, ?, 'pending')",

@@ -130,7 +130,13 @@ async def full_card(conn: sqlite3.Connection, cl: Clients, user: User, change_id
     if found is None:
         return None
     change, svc = found
-    return agent.alert(await agent.report_for(conn, cl, change, svc, user, CARD_VECTORS, CARD_BENCHMARKS), svc)
+    try:
+        report = await agent.report_for(conn, cl, change, svc, user, CARD_VECTORS, CARD_BENCHMARKS)
+    finally:
+        # No comparison yet (a failure, or too few peers before the census): ask again on the next open.
+        if change.id in CARD_BENCHMARKS and CARD_BENCHMARKS[change.id] is None:
+            del CARD_BENCHMARKS[change.id]
+    return agent.alert(report, svc)
 
 
 def _label(change: Change) -> str:

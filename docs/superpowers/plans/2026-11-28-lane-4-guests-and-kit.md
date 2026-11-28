@@ -127,10 +127,10 @@ git commit -m "Close the public API pages"
 
 **Interfaces:**
 - Produces:
-  - `quota.NEW_SERVICES_PER_DAY = 5`, `quota.CHECKS_PER_DAY = 15`, `quota.QUESTIONS_PER_DAY = 30`.
-  - `quota.allowed(conn, user: User, name: str, limit: int) -> bool`: always `True` for the owner, with nothing counted; otherwise `quota.take(conn, name, user.id, limit)`. The names used are `new_service`, `check` and `question`.
+  - `quota.NEW_SERVICES_PER_DAY = 5`, `quota.CHECKS_PER_DAY = 15`, `quota.QUESTIONS_PER_DAY = 30`, `quota.MESSAGES_PER_DAY = 200`.
+  - `quota.allowed(conn, user: User, name: str, limit: int) -> bool`: always `True` for the owner, with nothing counted; otherwise `quota.take(conn, name, user.id, limit)`. The names used are `new_service`, `check`, `question` and `message`.
   - `agent.is_onboarded(conn, url: str) -> bool`: `find_service(conn, url)` exists and has at least one snapshot.
-  - `users.MAX_MEMBERS = 50` and `users.has_room(conn) -> bool` (fewer than `MAX_MEMBERS` users whose status is `active` or `pending`). `users.join_member` and `users.start_email_only_join` create nobody when there is no room; a member who already exists is returned as today.
+  - `users.MAX_MEMBERS = 50` and `users.has_room(conn) -> bool` (fewer than `MAX_MEMBERS` users whose status is `active`: an unconfirmed email join holds no seat, or anyone with the join code could fill the bot from made-up addresses). `users.join_member` and `users.start_email_only_join` create nobody when there is no room; a member who already exists is returned as today. A pending member is made active only if there is room at that moment; if there is none they are told the bot is full and stay pending. No more than `users.MAX_PENDING_JOINS_PER_DAY = 20` new unconfirmed email joins are started in any 24 hours (`start_email_only_join` creates nobody past that, as when there is no room), so the join code cannot be used to send confirmation emails without bound.
 
 Where each applies, and the exact replies:
 
@@ -140,8 +140,11 @@ Where each applies, and the exact replies:
 | `handle`: a file, or a message with a link | always | `That's today's limit of 15 documents and links on this shared bot. It resets at midnight UTC.` |
 | `_ask`, for a non-empty question | always | `That's today's limit of 30 questions on this shared bot. It resets at midnight UTC.` (the metric outcome stays `ok`) |
 | `_start` with the right join code, for someone who is not a member, when there is no room | | `This Fine Print bot is full. Ask the person who runs it for a spot.` |
+| `handle`: every message and tap from a member, before anything else runs | always | `That's today's limit of 200 messages on this shared bot. It resets at midnight UTC.` Sent once a day; after that a message gets no reply and a tap is answered with the same words. |
 
-The numbers in the replies come from the constants. Email intake is not limited by this task.
+The numbers in the replies come from the constants. Email intake is limited the same way for a member who is not the owner: the ceiling on messages first, then one check for each attachment, link or body it reads, and a new service when a forwarded email would onboard one. At a limit the member is told by email, in the same words.
+
+The ceiling on messages is the backstop for paths that spend provider money outside the three limits: a `/watch <name>` lookup runs before the address is known, `/wrapped` writes its dissent with a chat model, and drafting an opt-out reads the clause with one. Tests for it: with the constant patched to 2, a member's third message gets the notice, the fourth gets nothing, a tap past the ceiling is answered with the notice and runs nothing, and the owner is never counted. Tests for the cap: five unconfirmed email joins leave room for a Telegram joiner, and confirming one of them after the bot has filled leaves it pending.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -266,17 +269,17 @@ git commit -m "Limit what each member can spend in a day and cap membership"
 **Interfaces:**
 - Consumes: `settings.showcase_service`, button data `h:demo` (Lane 0), `agent.report_for`, `agent.alert`, `notify.send_outgoing`, `advocate.OPT_OUT_THRESHOLD`.
 - Produces:
-  - `agent.showcase_change(conn) -> tuple[Service, Change] | None`: the service whose name equals `settings.showcase_service` ignoring case, and one of its material changes (`material >= settings.material_threshold`, or `partial`): the newest that offers an opt-out (`opt_out >= advocate.OPT_OUT_THRESHOLD`) when there is one, otherwise simply the newest. "Newest" is by `effective_at`, then `id`. `None` when the setting is empty, the service is unknown, or it has no material change.
+  - `agent.showcase_change(conn) -> tuple[Service, Change] | None`: the service the owner watches whose name equals `settings.showcase_service` ignoring case (the lowest id if there are two; a service only other members watch never counts, so nobody can put a look-alike in its place), and one of its material changes (`material >= settings.material_threshold`, or `partial`): the newest that offers an opt-out (`opt_out >= advocate.OPT_OUT_THRESHOLD`) when there is one, otherwise simply the newest. "Newest" is by `effective_at`, then `id`. `None` when the setting is empty, the service is unknown, or it has no material change.
   - `agent.watch_existing(conn, user: User, svc: Service) -> None`: adds the subscription if it is not there; no fetching and no judging.
-  - `bot.help_buttons() -> Buttons`: today's `HELP_BUTTONS` rows, preceded by `[("🎬 See a real alert", "v1:h:demo")]` when `settings.showcase_service` is set. Every place that sends `HELP_BUTTONS` uses it.
+  - `bot.help_buttons(conn) -> Buttons`: today's `HELP_BUTTONS` rows, preceded by `[("🎬 See a real alert", "v1:h:demo")]` when `agent.showcase_change(conn)` finds something to show, so the button is never dead. Every place that sends `HELP_BUTTONS` uses it. When the setting is set and nothing is found, the owner's own `/help` ends with one line saying so.
 
 The owner names a real service he already watches (for example `FP_SHOWCASE_SERVICE=Spotify`).
 
 Exact copy:
 
-- Before the card: `This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. Every button below is real, and nothing is ever sent without your tap.`
-- When there is nothing to show: `There is no alert to show on this bot yet.`
-- `WELCOME` gains, after its first paragraph:
+- Before the card: `This is a real change <b>{name}</b> made to its terms on {effective_at:%d %b %Y}. Every button below is real, and nothing is ever sent without your tap.` and, on a new line, `I've added <b>{name}</b> to your watchlist so you'll hear when it changes again; tap Unwatch on the card to undo that.`
+- When there is nothing to show (an old button tapped after the service went away): `There is no alert to show on this bot yet. Try /watch spotify to start your own list.`
+- `WELCOME` gains, after the sentence that says what the bot does (`I read the terms you agree to…`):
 
 ```
 Three things to try:
@@ -285,7 +288,7 @@ Three things to try:
 • Send me a contract, a link or a screenshot before you agree to it.
 ```
 
-  The first bullet is included only when `settings.showcase_service` is set (then the heading reads "Three things to try:", otherwise "Two things to try:").
+  The first bullet is included only when there is something to show (then the heading reads "Three things to try:", otherwise "Two things to try:").
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_bot.py` (add `from app.config import Settings`)
 
@@ -358,7 +361,7 @@ async def test_see_a_real_alert_with_nothing_to_show(conn, tg, monkeypatch):
 Run: `uv run pytest -q tests/test_bot.py -k "showcase or real_alert"`
 Expected: FAIL (`AttributeError: module 'app.bot' has no attribute 'help_buttons'`).
 
-- [ ] **Step 3: Implement.** The `h:demo` arm answers the callback, then either sends the "nothing to show" line or calls `watch_existing`, sends the intro, and sends `agent.alert(await agent.report_for(conn, cl, change, svc, user, {}, {}), svc)` with `notify.send_outgoing`.
+- [ ] **Step 3: Implement.** The `h:demo` arm answers the callback, then either sends the "nothing to show" line, or builds the card first (`agent.alert(await agent.report_for(conn, cl, change, svc, user, vectors, benchmarks), svc)`, with two module-level dicts as the caches, so a second tap makes no provider call) and only then calls `watch_existing`, sends the intro and sends the card with `notify.send_outgoing`. If building or sending fails, the member gets `I couldn't open that alert just now. Try again in a moment.`, is not subscribed, and the tap is counted as an error.
 
 - [ ] **Step 4: Run the whole suite**
 

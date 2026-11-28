@@ -213,6 +213,12 @@ def find_service(conn: sqlite3.Connection, url: str) -> Service | None:
     return None
 
 
+def is_onboarded(conn: sqlite3.Connection, url: str) -> bool:
+    """Whether this terms URL is a service already read at least once, so watching it costs nothing new."""
+    svc = find_service(conn, url)
+    return svc is not None and _has_history(conn, svc.id)
+
+
 def add_service(conn: sqlite3.Connection, name: str, url: str) -> Service:
     """The shared service for this terms URL, created if new.
 
@@ -959,6 +965,46 @@ async def subscribe(
     vectors: dict[int, list[float]] = {}
     reports = [await report_for(conn, cl, c, svc, user, vectors) for c in past_material_changes(conn, svc.id)]
     return svc, reports
+
+
+def showcase_change(conn: sqlite3.Connection) -> tuple[Service, Change] | None:
+    """The owner's showcase service (named in `showcase_service`, ignoring case) and one of its stored
+    material changes: the newest that offers an opt-out, else the newest. None when there is nothing to show.
+
+    Only a service the owner watches counts (lowest id if two share the name). A service's name comes
+    from its domain, so a look-alike that only members watch must never be shown as the real company."""
+    wanted = settings.showcase_service.strip().casefold()
+    if not wanted:
+        return None
+    named = [
+        s for s in rows(Service, conn.execute(
+            """SELECT s.* FROM services s
+               JOIN subscriptions x ON x.service_id = s.id
+               JOIN users u ON u.id = x.user_id AND u.role = 'owner'
+               ORDER BY s.id"""
+        ))
+        if s.name.casefold() == wanted
+    ]
+    if not named:
+        return None
+    svc = named[0]
+    material = rows(Change, conn.execute(
+        """SELECT * FROM changes WHERE service_id = ? AND (material >= ? OR partial = 1)
+           ORDER BY effective_at DESC, id DESC""",
+        (svc.id, settings.material_threshold),
+    ))
+    if not material:
+        return None
+    offering = [c for c in material if c.opt_out is not None and c.opt_out >= advocate.OPT_OUT_THRESHOLD]
+    return svc, (offering or material)[0]
+
+
+def watch_existing(conn: sqlite3.Connection, user: User, svc: Service) -> None:
+    """Put an already-read service on a member's watchlist: no fetching, no judging, no new-service quota."""
+    conn.execute(
+        "INSERT OR IGNORE INTO subscriptions (user_id, service_id, created_at) VALUES (?, ?, ?)",
+        (user.id, svc.id, now()),
+    )
 
 
 def unsubscribe(conn: sqlite3.Connection, user: User, service_id: int) -> Service | None:
