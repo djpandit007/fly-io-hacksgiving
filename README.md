@@ -14,22 +14,25 @@ Built for [Fly.io Hacksgiving](https://fly.io/hacksgiving), Nov 23–29, 2026. M
 
 The join link is in our submission notes. Open it in Telegram and press Start; then try three things.
 
-1. **See a real alert.** Tap `🎬 See a real alert`. It opens a change a real company made to its terms
-   in the past year, as a full card: what changed in plain English, who it favours, and buttons for
-   `🔍 What changed` (the exact words, removed and added) and `🔬 How I checked` (where the old text came
-   from, and Jev's typed answers). It adds that service to your watchlist; `Unwatch` on the card undoes it.
+1. **See a real alert.** Tap `🎬 See a real alert`. It opens a change a real company made to its terms, as
+   a full card: what changed in plain English, who it favours, and buttons for `🔍 What changed` (the
+   exact words, removed and added) and `🔬 How I checked` (where the old text came from, and Jev's typed
+   answers). It adds that service to your watchlist; `🗑 Unwatch <Service>` on the card undoes it.
 2. **Tell it what you use.** `/watch spotify`, or any service by name, domain or link. For a service in
    the census it first says what its terms say today, then reads a year of past versions and sums up
-   the material changes. `🔎 Open a change` opens any of them as a full card. `/radar` shows how common
-   each red flag is across about 80 popular services.
-3. **Send it a contract.** A lease, a job offer or an app's terms, as a PDF, a link or a screenshot. You
-   get a verdict card with red flags and the clauses behind them. Set `/jurisdiction` (for example
-   `US-CA`) for local consumer-law notes. `📝 Generate Redline Kit` builds a tracked-changes `.docx`, an
-   annotated PDF and a negotiation email on a separate Sprite, which tells you what it is doing as it goes.
+   the material changes. `🔎 Open a change` lists the ten newest and opens any of them as a full card.
+   `/radar` shows how common each red flag is across about 80 popular services.
+3. **Send it a contract.** A lease, a job offer or a freelance contract (or an app's terms), as a PDF, a
+   link or a screenshot. You get a verdict card with red flags and the clauses behind them. Set
+   `/jurisdiction` (for example `US-CA`) for local consumer-law notes. For a personal contract with red
+   flags, tap `📝 Generate Redline Kit` within 10 minutes: it builds a tracked-changes `.docx`, an annotated
+   PDF and a negotiation email on a separate Sprite, which tells you what it is doing as it goes.
 
-Nothing is sent on your behalf unless you tap `✅ Approve & Send` on a draft. A shared bot has daily
-limits for everyone but its owner: 5 new services, 15 documents or links, 30 questions and 200 messages
-and taps, resetting at midnight UTC. Services someone already watches stay instant.
+Nothing is sent on your behalf unless you tap `✅ Approve & Send` on a draft opt-out notice; a redline kit
+is only delivered to you. A shared bot has daily limits for everyone but its owner: 5 new services, 15
+documents or links, 30 questions and 200 messages and taps. Everyone, the owner included, gets 5 redline
+kits and 10 link checks that need the Scout a day. Limits reset at midnight UTC. Services someone already
+watches stay instant.
 
 ## What it does
 
@@ -37,8 +40,8 @@ and taps, resetting at midnight UTC. Services someone already watches stay insta
 |---|---|
 | **Terms watch** (daily) | Fetch each watched terms page → normalise → section diff against the last snapshot → Jev judges each changed section → material ones get a plain-English summary, sent to every member who watches that service |
 | **History on day one** | A newly watched service is backfilled with a year of versions from Open Terms Archive or the Wayback Machine; the next member to watch it gets that history instantly |
-| **Show the work** | Every change card has `🔍 What changed` (a word-by-word diff) and `🔬 How I checked` (the source of the old text and Jev's answers); `🔎 Open a change` on a `/watch` reply opens any material change of the past year |
-| **Census** | The owner grades about 80 popular services' terms and privacy policies against the red flags, with Jev; `/radar` shows how common each flag is, and a change card's 📊 line says how severe its clause is next to comparable public clauses |
+| **Show the work** | Every change card has `🔍 What changed` (a word-by-word diff) and `🔬 How I checked` (the source of the old text and Jev's answers); `🔎 Open a change` on a `/watch` reply lists the ten newest material changes of the past year and opens any of them |
+| **Census** | The owner grades about 80 popular services' terms and privacy policies against the red flags, with Jev; `/radar` shows how common each flag is, and the 📊 line on change and verdict cards says how severe a clause is next to comparable public clauses |
 | **Before you agree** | Send a link, PDF or screenshot → red-flag card (auto-renewal, arbitration, data sharing…) with the ToS;DR community grade |
 | **Deadline ledger** | Opt-out windows from changes, plus deadlines LlamaExtract pulls from your own documents (lease, offer letter) → your private calendar feed and nudges 3 days ahead |
 | **Counter-measures** | An opt-out notice drafted for a change that offers one, sent only after you tap `✅ Approve & Send`; a redline kit for a contract you send |
@@ -54,8 +57,8 @@ distinct services, not members.
 
 | Provider | Its one job | How the Sprite reaches it |
 |---|---|---|
-| **TypeSafe's Jev** (`jev-1.14`) | Every judgment, as a typed answer: is a change material (Noul), its category and who it favours (Choice), how much it matters (Score), whether there is an opt-out (Noul); the census grades | Served by OpenCode, through a Custom API connector |
-| **OpenCode's chat models** | Writing: plain-language summaries, verdict cards, `/watch` overviews, the Wrapped dissent (`deepseek-v4.1-flash`); `/ask`'s researcher and writer agents, and a verifier on another model (`glm-5.3-flash`) that rejects claims the quoted clauses don't state | The same OpenCode Custom API connector |
+| **TypeSafe's Jev** (`jev-1.14`) | Judging changes and red flags, as typed answers: is a change material (Noul), its category and who it favours (Choice), how much it matters (Score), whether there is an opt-out (Noul); whether a contract or the census has each red flag | Served by OpenCode, through a Custom API connector |
+| **OpenCode's chat models** | Writing: plain-language summaries, verdict cards, `/watch` overviews, the Wrapped dissent (`deepseek-v4.1-flash`); `/ask`'s researcher and writer agents, and a verifier on another model (`glm-5.3-flash`) that rejects claims the quoted clauses don't state; reading an opt-out instruction from a clause; the redline kit's two counsel passes, run on the Advocate | The same OpenCode Custom API connector |
 | **Pinecone** | Embeddings and clause memory: "you already accepted similar wording from Spotify and Uber", limited to *your* services; the census clauses and the 📊 benchmark line | Pinecone connector |
 | **AgentMail** | The shared inbox members forward mail to, email replies, and opt-outs a member approved | AgentMail connector; the Advocate has its own, send only |
 | **Exa** | Finds a service's terms page from a name (`/watch notion`) and reads pages that block scrapers | Exa connector |
@@ -127,12 +130,18 @@ bubble in Telegram shows each step as it happens.
 - **Email-only members:** someone without Telegram emails the shared inbox with the join code in the
   subject, and gets verdicts back by email.
 - **Limits:** at most 50 members, the owner included. Every member but the owner has daily limits (5 new
-  services, 15 documents or links, 30 questions, 200 messages and taps), and each message at a limit says so.
+  services, 15 documents or links, 30 questions, 200 messages and taps), and everyone, the owner included,
+  has 5 redline kits and 10 Scout link checks a day. A message at a limit says so; past the 200-message
+  ceiling only the first message of the day is answered, and the rest are ignored.
 - **Revoking:** `/remove <id>` (see `/members`) stops serving one member. A removed member can rejoin with
   the join code while there is room, so change `FP_JOIN_CODE` and redeploy to stop joins with the old code.
-- **A real alert for newcomers:** set `FP_SHOWCASE_SERVICE` to a service you watch that has a material
-  change, and the welcome and `/help` get `🎬 See a real alert`. If nothing matches, the button is hidden
-  and your own `/help` ends with a warning.
+- **A real alert for newcomers:** set `FP_SHOWCASE_SERVICE` to the name of a service you watch that has a
+  material change, as the bot shows it (for example `Spotify`; case does not matter, and a domain does not
+  match), and the welcome and `/help` get `🎬 See a real alert`. It opens that service's newest change that
+  offers an opt-out, else its newest, and its `✉️ Review & Draft Opt-Out` works for guests too, so a guest
+  can send a real opt-out notice to the real company from the shared inbox (at most 5 per member and 3 to
+  one address or form a day). If nothing matches, the button is hidden and your own `/help` ends with a
+  warning.
 
 Each member's watchlist, deadlines, calendar feed and Wrapped are private to them.
 
@@ -156,7 +165,8 @@ Each member's watchlist, deadlines, calendar feed and Wrapped are private to the
 | `/stats` | owner | the past 7 days: daily runs and failures, provider calls and response times, cost the providers reported, usage totals, answer feedback |
 | `/census` | owner | the census's status |
 | `/census run` | owner | grade the census services' terms and privacy policies, and publish their clauses to clause memory |
-| `/census drop <domain>` | owner | remove a wrongly graded service; the next run grades it again |
+| `/census drop <domain>` | owner | remove a wrongly graded service; later runs skip it until `/census restore <domain>` |
+| `/census restore <domain>` | owner | let a dropped service be graded again on the next run |
 | *a link, PDF, screenshot or photo* | members | "before you agree" check |
 
 Typing `/` shows the command menu; the owner's menu also lists the owner commands. Before someone joins,
