@@ -733,6 +733,8 @@ git commit -m "Add /radar: what popular services' terms say today"
 
 ### Task 7: The census on `/watch`, and watching several at once
 
+**Scope cut (28 Nov, under the index plan's cut order):** watching several services at once is not built. Only the **Census line** below is built, with its two tests (`test_watch_says_what_a_census_service_says_today` and `test_watch_never_lends_a_platforms_grades_to_a_page_hosted_on_it`). `names_in`, `WATCH_OFFERS`, `_subscribe_by_name`, `_watch_many`, the offer, the closing message and the `wa` tap are left out; the `wa` button data from the foundation stays unused.
+
 **Files:**
 - Modify: `app/bot.py` (`_watch`, `handle`, `_dispatch`; new `names_in`, `WATCH_OFFERS`, `_subscribe_by_name`, `_watch_many`)
 - Test: `tests/test_bot.py`
