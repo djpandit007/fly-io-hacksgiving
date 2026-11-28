@@ -6,6 +6,7 @@ forwarded (a link, a PDF, a screenshot) gets a "before you agree" check.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from app import (
     advocate,
     agent,
     ask,
+    card,
     feedback,
     judge,
     ledger,
@@ -25,6 +27,7 @@ from app import (
     progress,
     taps,
     users,
+    wrapped,
 )
 from app.agent import Clients
 from app.config import settings
@@ -582,6 +585,35 @@ async def _send_reply(tg: Telegram, chat: int, reply: advocate.Reply) -> None:
         await tg.send(chat, reply.text, buttons=reply.buttons)
 
 
+NOTHING_TO_WRAP = "You're not watching anything yet, so there is no year to wrap up. Try /watch spotify."
+
+
+async def _wrapped(
+    conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User, chat: int, reply_to: int | None
+) -> None:
+    """The year in review: the Agreed Wrapped card, then the written dissent.
+
+    A card that cannot be drawn or sent is logged by type and skipped; the text still goes out."""
+    if not agent.services_for(conn, user.id):
+        await tg.send(chat, NOTHING_TO_WRAP)
+        return
+    year, picture = 0, None
+    async with progress.working(tg, chat, reply_to) as w:
+        w.stage("Looking back over your year…")
+        try:
+            numbers = wrapped.stats(conn, user)
+            year, picture = numbers.year, await asyncio.to_thread(card.render, numbers)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("drawing the Wrapped card failed: %s", type(exc).__name__)
+        text = await agent.wrapped(conn, cl, user)
+    if picture is not None:
+        try:
+            await tg.send_photo(chat, f"agreed-wrapped-{year}.png", picture, caption=f"<b>Agreed Wrapped {year}</b>")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sending the Wrapped card failed: %s", type(exc).__name__)
+    await _reply(conn, tg, chat, [text], reply_to)
+
+
 async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incoming) -> None:
     if msg.kind == "tap":
         await handle_tap(conn, cl, tg, msg)
@@ -655,10 +687,7 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
             advocate.arm_redline(user)
             await tg.send(chat, advocate.REDLINE_ARMED)
         elif cmd == "/wrapped":
-            async with progress.working(tg, chat, msg.message_id) as w:
-                w.stage("Looking back over your year…")
-                text = await agent.wrapped(conn, cl, user)
-            await _reply(conn, tg, chat, [text], msg.message_id)
+            await _wrapped(conn, cl, tg, user, chat, msg.message_id)
         elif cmd in ("/members", "/remove", "/stats"):
             if not user.is_owner:
                 await tg.send(chat, "That command is owner-only.")
