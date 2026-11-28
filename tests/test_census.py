@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -308,3 +309,166 @@ async def test_a_census_clause_is_never_a_precedent_the_member_accepted():
     found = await memory.similar(gw, "Disputes go to arbitration.", exclude_service="Acme", services=["Acme", "Spotify"])
     await gw.aclose()
     assert [p.text for p in found] == ["Watched text."]
+
+
+# --- Running the census ------------------------------------------------------------------------------
+
+TERMS = "## Terms\n" + "These terms are an agreement between you and us. " * 60
+PRIVACY = "## Privacy\n" + "This privacy policy explains what we collect. " * 60
+CL = SimpleNamespace(pinecone=object(), ai=None, exa=None, llama=None, swarm=None)
+
+
+def stub_grading(monkeypatch, published=None, broken=()):
+    """Grade and publish without Jev or Pinecone; no name is ever looked up on the network."""
+    async def grade(gw, name, role, text):
+        if name in broken:
+            raise RuntimeError("jev is down")
+        return [FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0)]
+
+    async def publish(gw, name, domain, role, grades):
+        (published if published is not None else []).append((name, role))
+        return 1
+
+    async def not_found(query, cl=None, client=None):
+        return None
+
+    monkeypatch.setattr(census, "grade", grade)
+    monkeypatch.setattr(census, "publish", publish)
+    monkeypatch.setattr(census.discover, "find_terms_url", not_found)
+
+
+def serve(monkeypatch, pages, asked=None):
+    """Every page the census reads comes from `pages`: a dict by URL, or one text for any URL."""
+    async def read_page(cl, url):
+        if asked is not None:
+            asked.append(url)
+        return pages[url] if isinstance(pages, dict) else pages
+
+    monkeypatch.setattr(census, "read_page", read_page)
+
+
+def test_looks_like_refuses_walls_and_wrong_pages():
+    assert census.looks_like("terms", TERMS) and census.looks_like("privacy", PRIVACY)
+    assert not census.looks_like("terms", "Please accept cookies to continue.")
+    assert not census.looks_like("privacy", TERMS)   # long enough, but never says privacy
+
+
+async def test_read_page_never_uses_the_scout(monkeypatch):
+    seen = {}
+
+    async def page_text(cl, url, *, may_scout=None, **_):
+        seen["may_scout"] = may_scout()
+        return TERMS
+
+    monkeypatch.setattr(census.agent, "page_text", page_text)
+    assert await census.read_page(CL, "https://acme.test/terms") == TERMS and seen == {"may_scout": False}
+
+
+async def test_run_grades_saves_and_skips_what_has_not_changed(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    seeds = (Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy"), Seed("Beta", "https://beta.test/tos"))
+    pages = {"https://acme.test/terms": TERMS, "https://acme.test/privacy": PRIVACY, "https://beta.test/tos": TERMS}
+    asked = []
+    serve(monkeypatch, pages, asked)
+    first = await census.run(conn, CL, seeds)
+    assert (first.graded, first.unchanged, first.failed, first.published) == (3, 0, [], 3)
+    assert sorted(asked) == sorted(pages) and census.status(conn).services == 2
+    second = await census.run(conn, CL, seeds)
+    assert (second.graded, second.unchanged, second.published) == (0, 3, 0)
+
+
+async def test_a_page_that_is_not_the_terms_is_reported_and_never_published(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+    serve(monkeypatch, "Please accept cookies to continue.")
+    summary = await census.run(conn, CL, (Seed("Acme", "https://acme.test/terms"),))
+    assert summary.failed == ["Acme (terms)"] and published == []
+    assert conn.execute("SELECT COUNT(*) FROM census").fetchone()[0] == 0
+
+
+async def test_a_page_that_cannot_be_read_is_reported_too(conn, monkeypatch):
+    stub_grading(monkeypatch)
+
+    async def unreadable(cl, url):
+        raise RuntimeError("couldn't read the page")
+
+    monkeypatch.setattr(census, "read_page", unreadable)
+    summary = await census.run(conn, CL, (Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy"),))
+    assert (summary.graded, summary.failed) == (0, ["Acme (terms)", "Acme (privacy)"])
+
+
+async def test_one_bad_service_does_not_stop_the_rest_and_progress_is_reported(conn, monkeypatch):
+    stub_grading(monkeypatch, broken=("Svc3",))
+    serve(monkeypatch, TERMS)
+    said = []
+
+    async def notify(text):
+        said.append(text)
+
+    seeds = tuple(Seed(f"Svc{n}", f"https://svc{n}.test/terms") for n in range(25))
+    summary = await census.run(conn, CL, seeds, notify=notify)
+    assert (summary.graded, summary.failed) == (24, ["Svc3 (terms)"])
+    assert said == ["Census: 10 of 25 services done…", "Census: 20 of 25 services done…"]
+
+
+async def test_run_stops_at_one_hundred_services(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    asked = []
+    serve(monkeypatch, TERMS, asked)
+    await census.run(conn, CL, tuple(Seed(f"S{n}", f"https://s{n}.test/terms") for n in range(120)))
+    assert len(asked) == 100
+
+
+async def test_terms_found_elsewhere_are_graded_there_but_keyed_by_the_seed(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    looked_up = []
+
+    async def found(query, cl=None, client=None):
+        looked_up.append(query)
+        return "https://www.acme.test/legal/terms"
+
+    monkeypatch.setattr(census.discover, "find_terms_url", found)
+    serve(monkeypatch, {"https://acme.test/terms": "Page not found.", "https://www.acme.test/legal/terms": TERMS,
+                        "https://acme.test/privacy": "Please log in."})
+    summary = await census.run(conn, CL, (Seed("Acme", "https://acme.test/terms", "https://acme.test/privacy"),))
+    assert (summary.graded, summary.failed) == (1, ["Acme (privacy)"])
+    assert looked_up == ["Acme"]  # only the terms are looked for elsewhere
+    rows = census.stored(conn, "acme.test")
+    assert {(r.role, r.url) for r in rows} == {("terms", "https://www.acme.test/legal/terms")}
+
+
+async def test_a_clause_that_is_no_longer_there_is_withdrawn(conn, monkeypatch):
+    stub_grading(monkeypatch)
+    withdrawn = []
+
+    async def unpublish(gw, rows):
+        withdrawn.extend((r.flag, r.clause) for r in rows)
+        return len(rows)
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    seed = Seed("Acme", "https://acme.test/terms")
+    serve(monkeypatch, TERMS)
+    await census.run(conn, CL, (seed,))
+    assert withdrawn == []  # nothing was there before
+
+    async def regrade(gw, name, role, text):
+        return [FlagGrade(flag="arbitration", p=0.9), FlagGrade(flag="auto_renews", p=0.9, clause="r", severity=1.0)]
+
+    monkeypatch.setattr(census, "grade", regrade)
+    serve(monkeypatch, TERMS + "Changed.")
+    summary = await census.run(conn, CL, (seed,))
+    assert summary.graded == 1 and withdrawn == [("arbitration", "c")]
+
+
+async def test_without_pinecone_nothing_is_published_or_withdrawn(conn, monkeypatch):
+    published = []
+    stub_grading(monkeypatch, published)
+
+    async def unpublish(gw, rows):
+        raise AssertionError("nothing to withdraw from")
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    serve(monkeypatch, TERMS)
+    summary = await census.run(conn, SimpleNamespace(**{**vars(CL), "pinecone": None}),
+                               (Seed("Acme", "https://acme.test/terms"),))
+    assert (summary.graded, summary.published, published) == (1, 0, [])

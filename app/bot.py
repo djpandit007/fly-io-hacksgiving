@@ -6,6 +6,7 @@ forwarded (a link, a PDF, a screenshot) gets a "before you agree" check.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from app import (
     advocate,
     agent,
     ask,
+    census,
     feedback,
     judge,
     ledger,
@@ -23,6 +25,7 @@ from app import (
     metrics,
     playbooks,
     progress,
+    sprite,
     taps,
     users,
 )
@@ -54,6 +57,7 @@ OWNER_MENU = [
     ("members", "Who has joined"),
     ("stats", "How the bot is running"),
     ("remove", "Remove a member"),
+    ("census", "Grade popular services' terms"),
 ]
 COMMANDS = frozenset({"/start", *(f"/{c}" for c, _ in MEMBER_MENU + EMAIL_MENU + OWNER_MENU)})
 
@@ -101,7 +105,8 @@ OWNER_HELP = """
 <b>Owner</b>
 /members — who has joined
 /stats — how the bot is running: daily runs, providers, cost and usage
-/remove <i>id</i> — remove a member"""
+/remove <i>id</i> — remove a member
+/census — popular services graded for benchmarks: /census run, /census drop <i>domain</i>"""
 
 WELCOME = """Welcome to <b>Fine Print</b>, {name}! 👋
 
@@ -315,6 +320,89 @@ async def _remove(conn: sqlite3.Connection, tg: Telegram, user: User, arg: str) 
         return
     ok = users.remove(conn, int(arg))
     await tg.send(user.chat_id, f"Removed member {arg}." if ok else f"No member {esc(arg)} to remove.")
+
+
+CENSUS_USAGE = "Usage: /census, /census run, or /census drop <domain>."
+CENSUS_NAMED = 10  # failed documents named in the finished message; the rest are counted
+
+# The census run going in the background, kept so it is not collected and so only one runs at a time.
+census_task: asyncio.Task[None] | None = None
+
+
+def _census_finished(summary: census.RunSummary) -> str:
+    failed = f"{len(summary.failed)} failed"
+    if summary.failed:
+        named = ", ".join(esc(f) for f in summary.failed[:CENSUS_NAMED])
+        more = len(summary.failed) - CENSUS_NAMED
+        failed += f" ({named}{f' and {more} more' if more > 0 else ''})"
+    return (f"Census finished: {summary.graded} documents graded, {summary.unchanged} unchanged, {failed}, "
+            f"{summary.published} clauses published.")
+
+
+async def _run_census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, chat: int) -> None:
+    """The whole run, holding the Sprite awake (the hold is refreshed until the run ends) and reporting to
+    the owner's chat. Never raises: a run that stops is reported by its exception type only."""
+    async def notify(text: str) -> None:
+        await tg.send(chat, text)
+
+    try:
+        async with sprite.stay_awake("census", expire="10m"):
+            summary = await census.run(conn, cl, census.SEEDS, notify=notify)
+        text = _census_finished(summary)
+    except Exception as exc:  # noqa: BLE001 — the bot stays up; the owner is told which kind of failure
+        log.error("census run stopped: %s", type(exc).__name__)
+        text = f"Census stopped: {type(exc).__name__}."
+    try:
+        await tg.send(chat, text)
+    except Exception as exc:  # noqa: BLE001
+        log.error("census report failed: %s", type(exc).__name__)
+
+
+async def _census_drop(conn: sqlite3.Connection, cl: Clients | None, tg: Telegram, chat: int, typed: str) -> None:
+    """Withdraw a domain's clauses from benchmarks, then delete its rows; nothing is deleted unless every
+    published clause was withdrawn."""
+    domain = census.site(typed.lower())
+    rows = census.stored(conn, domain)
+    if not rows:
+        await tg.send(chat, f"Nothing in the census for {esc(domain)}.")
+        return
+    withdrawn = 0
+    pinecone = cl.pinecone if cl is not None else None
+    if pinecone is not None:
+        located = [r for r in rows if r.clause is not None and r.severity is not None]
+        withdrawn = await census.unpublish(pinecone, located) if located else 0
+        if withdrawn < len(located):
+            await tg.send(chat, f"Couldn't withdraw every clause for {esc(domain)} from benchmarks, so nothing "
+                                "was dropped. Try again.")
+            return
+    removed = census.drop(conn, domain)
+    await tg.send(chat, f"Dropped {esc(domain)}: {len(removed)} rows removed, {withdrawn} clauses withdrawn "
+                        "from benchmarks.")
+
+
+async def _census(conn: sqlite3.Connection, cl: Clients, tg: Telegram, user: User, arg: str) -> None:
+    global census_task
+    chat = user.chat_id
+    sub, _, rest = arg.partition(" ")
+    sub, rest = sub.lower(), rest.strip()
+    if not arg:
+        st, listed = census.status(conn), len(census.SEEDS)
+        if st.graded_at is None:
+            await tg.send(chat, f"Census: {listed} services listed, none graded yet. Send /census run to start.")
+        else:
+            await tg.send(chat, f"Census: {listed} services listed, {st.services} graded ({st.documents} documents),"
+                                f" last graded {st.graded_at:%d %b %Y}.")
+    elif sub == "run" and not rest:
+        if census_task is not None and not census_task.done():
+            await tg.send(chat, "A census run is already going.")
+            return
+        census_task = asyncio.create_task(_run_census(conn, cl, tg, chat))
+        listed = min(len(census.SEEDS), census.MAX_SERVICES)
+        await tg.send(chat, f"Census started: {listed} services. I'll report as it goes.")
+    elif sub == "drop" and rest and " " not in rest:
+        await _census_drop(conn, cl, tg, chat, rest)
+    else:
+        await tg.send(chat, esc(CENSUS_USAGE))
 
 
 VERIFY_REPLIES = {
@@ -659,13 +747,15 @@ async def handle(conn: sqlite3.Connection, cl: Clients, tg: Telegram, msg: Incom
                 w.stage("Looking back over your year…")
                 text = await agent.wrapped(conn, cl, user)
             await _reply(conn, tg, chat, [text], msg.message_id)
-        elif cmd in ("/members", "/remove", "/stats"):
+        elif cmd in ("/members", "/remove", "/stats", "/census"):
             if not user.is_owner:
                 await tg.send(chat, "That command is owner-only.")
             elif cmd == "/members":
                 await _members(conn, tg, user)
             elif cmd == "/stats":
                 await tg.send(chat, metrics.report(conn))
+            elif cmd == "/census":
+                await _census(conn, cl, tg, user, arg)
             else:
                 await _remove(conn, tg, user, arg)
         elif m := URL.search(msg.text):

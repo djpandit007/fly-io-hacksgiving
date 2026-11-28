@@ -1,10 +1,13 @@
 """Telegram conversation: claiming, joining, strangers, owner-only commands and member isolation."""
 
+import asyncio
+from types import SimpleNamespace
+
 import httpx
 import pytest
 import respx
 
-from app import agent, bot, db, ledger, users
+from app import agent, bot, census, db, ledger, users
 from app.telegram import Incoming
 
 
@@ -407,7 +410,7 @@ async def test_menus_match_the_counted_commands():
     menu = {f"/{c}" for c, _ in bot.MEMBER_MENU + bot.EMAIL_MENU + bot.OWNER_MENU}
     assert bot.COMMANDS == menu | {"/start"}
     assert bot.COMMANDS == {"/start", "/help", "/watch", "/list", "/deadlines", "/email", "/verify", "/wrapped",
-                            "/members", "/remove", "/stats", "/ask", "/jurisdiction", "/redline"}
+                            "/members", "/remove", "/stats", "/ask", "/jurisdiction", "/redline", "/census"}
 
 
 async def test_setup_failure_does_not_raise(conn):
@@ -1050,3 +1053,135 @@ async def test_link_check_passes_the_member_to_the_check(conn, tg, monkeypatch):
     await say(conn, tg, 2, "/start join-code")
     await say(conn, tg, 2, "https://acme.test/terms")
     assert seen == [2]
+
+
+# --- The census ---------------------------------------------------------------------------------------
+
+async def test_census_is_owner_only_and_reports_its_status(conn, tg, monkeypatch):
+    from datetime import UTC, datetime
+
+    await say(conn, tg, 1, "/start owner-code")
+    await say(conn, tg, 2, "/start join-code")
+    await say(conn, tg, 2, "/census run")
+    assert tg.to(2)[-1] == "That command is owner-only."
+    monkeypatch.setattr(census, "SEEDS", tuple(census.Seed(f"S{n}", f"https://s{n}.test/t") for n in range(82)), raising=False)
+    await say(conn, tg, 1, "/census")
+    assert tg.to(1)[-1] == "Census: 82 services listed, none graded yet. Send /census run to start."
+    at = datetime(2026, 11, 29, 9, tzinfo=UTC)
+    census.save(conn, census.SEEDS[0], "terms", "https://s0.test/t", "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)], at=at)
+    census.save(conn, census.SEEDS[0], "privacy", "https://s0.test/p", "s" * 64, [census.FlagGrade(flag="arbitration", p=0.9)], at=at)
+    await say(conn, tg, 1, "/census")
+    assert tg.to(1)[-1] == "Census: 82 services listed, 1 graded (2 documents), last graded 29 Nov 2026."
+
+
+async def test_a_second_census_run_is_refused_while_one_is_going(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    release = asyncio.Event()
+
+    async def slow_run(conn_, cl_, seeds, notify=None):
+        await release.wait()
+        return census.RunSummary(graded=118, unchanged=3, failed=["Acme (terms)", "Beta (privacy)"], published=412)
+
+    monkeypatch.setattr(census, "run", slow_run)
+    monkeypatch.setattr(census, "SEEDS", tuple(census.Seed(f"S{n}", f"https://s{n}.test/t") for n in range(82)))
+    await say(conn, tg, 1, "/census run")
+    assert tg.to(1)[-1] == "Census started: 82 services. I'll report as it goes."
+    await say(conn, tg, 1, "/census run")
+    assert tg.to(1)[-1] == "A census run is already going."
+    release.set()
+    await bot.census_task
+    assert tg.to(1)[-1] == ("Census finished: 118 documents graded, 3 unchanged, 2 failed "
+                            "(Acme (terms), Beta (privacy)), 412 clauses published.")
+
+
+async def test_a_census_run_reports_progress_and_caps_the_failures_it_names(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def run(conn_, cl_, seeds, notify=None):
+        await notify("Census: 10 of 82 services done…")
+        return census.RunSummary(graded=5, failed=[f"S{n} (terms)" for n in range(13)])
+
+    monkeypatch.setattr(census, "run", run)
+    await say(conn, tg, 1, "/census run")
+    await bot.census_task
+    names = ", ".join(f"S{n} (terms)" for n in range(10))
+    assert tg.to(1)[-2:] == ["Census: 10 of 82 services done…",
+                             (f"Census finished: 5 documents graded, 0 unchanged, 13 failed ({names} and 3 more), "
+                              "0 clauses published.")]
+
+    async def clean(conn_, cl_, seeds, notify=None):
+        return census.RunSummary(graded=2, published=4)
+
+    monkeypatch.setattr(census, "run", clean)
+    await say(conn, tg, 1, "/census run")
+    await bot.census_task
+    assert tg.to(1)[-1] == "Census finished: 2 documents graded, 0 unchanged, 0 failed, 4 clauses published."
+
+
+async def test_a_census_run_that_raises_is_reported_and_the_bot_stays_up(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+
+    async def broken(conn_, cl_, seeds, notify=None):
+        raise RuntimeError("secret page text")
+
+    monkeypatch.setattr(census, "run", broken)
+    await say(conn, tg, 1, "/census run")
+    await bot.census_task
+    assert tg.to(1)[-1] == "Census stopped: RuntimeError."
+    await say(conn, tg, 1, "/census")
+    assert tg.to(1)[-1].startswith("Census: ")
+
+
+def _graded(conn, located=1):
+    seed = census.Seed("Spotify", "https://www.spotify.com/us/legal/end-user-agreement/")
+    grades = [census.FlagGrade(flag="arbitration", p=0.9, clause="c", severity=2.0) for _ in range(located)]
+    grades += [census.FlagGrade(flag="auto_renews", p=0.1)]
+    census.save(conn, seed, "terms", seed.terms, "s" * 64, grades)
+
+
+async def test_census_drop_without_pinecone_removes_the_rows(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+    await say(conn, tg, 1, "/census drop spotify.com")
+    assert tg.to(1)[-1] == "Dropped spotify.com: 2 rows removed, 0 clauses withdrawn from benchmarks."
+    assert census.status(conn).services == 0
+    await say(conn, tg, 1, "/census drop spotify.com")
+    assert tg.to(1)[-1] == "Nothing in the census for spotify.com."
+
+
+async def test_census_drop_withdraws_every_clause_before_removing_the_rows(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+    withdrawn = []
+
+    async def unpublish(gw, rows):
+        withdrawn.extend(r.flag for r in rows)
+        return len(rows)
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    cl = SimpleNamespace(pinecone=object())
+    await bot.handle(conn, cl, tg, Incoming(chat_id=1, name="Owner", text="/census drop spotify.com"))
+    assert tg.to(1)[-1] == "Dropped spotify.com: 2 rows removed, 1 clauses withdrawn from benchmarks."
+    assert withdrawn == ["arbitration"] and census.status(conn).services == 0
+
+
+async def test_census_drop_keeps_the_rows_when_a_clause_could_not_be_withdrawn(conn, tg, monkeypatch):
+    await say(conn, tg, 1, "/start owner-code")
+    _graded(conn)
+
+    async def unpublish(gw, rows):
+        return 0
+
+    monkeypatch.setattr(census, "unpublish", unpublish)
+    cl = SimpleNamespace(pinecone=object())
+    await bot.handle(conn, cl, tg, Incoming(chat_id=1, name="Owner", text="/census drop spotify.com"))
+    assert tg.to(1)[-1] == ("Couldn't withdraw every clause for spotify.com from benchmarks, so nothing was "
+                            "dropped. Try again.")
+    assert census.status(conn).services == 1
+
+
+async def test_census_usage_is_escaped(conn, tg):
+    await say(conn, tg, 1, "/start owner-code")
+    for wrong in ("/census sweep", "/census drop", "/census run now"):
+        await say(conn, tg, 1, wrong)
+        assert tg.to(1)[-1] == "Usage: /census, /census run, or /census drop &lt;domain&gt;."

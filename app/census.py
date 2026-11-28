@@ -7,19 +7,22 @@ matters. The clause is always a section of the given text, never model output.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
-from app import benchmark, db, discover, judge, memory, playbooks
+from app import agent, benchmark, census_seed, db, discover, judge, memory, playbooks
+from app.agent import Clients
 from app.census_seed import Seed
 from app.db import DOC_ROLE_LABELS, CensusRow
 from app.gateway import Gateway
-from app.watch import sections
+from app.watch import sections, sha
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +33,11 @@ WINDOW_OVERLAP = 5_000
 MAX_CANDIDATES = 3
 CLAUSE_CHARS = 2_000
 STATE_BUDGET_CHARS = 60_000
+SEEDS = census_seed.SEEDS  # the services /census runs over
+MAX_SERVICES = 100
+CONCURRENCY = 4
+PROGRESS_EVERY = 10
+MIN_PAGE_CHARS = 2_000
 
 # Flags that ask whether something is missing. A window without the relevant section looks as if the
 # right were missing, so every window must agree; and an absence has no clause to quote.
@@ -241,6 +249,13 @@ def save(conn: sqlite3.Connection, seed: Seed, role: str, url: str, sha: str, gr
         )
 
 
+def stored(conn: sqlite3.Connection, domain: str, role: str | None = None) -> list[CensusRow]:
+    """A domain's rows, or one document's when a role is given."""
+    if role is None:
+        return db.rows(CensusRow, conn.execute("SELECT * FROM census WHERE domain = ?", (domain,)))
+    return db.rows(CensusRow, conn.execute("SELECT * FROM census WHERE domain = ? AND role = ?", (domain, role)))
+
+
 def graded_sha(conn: sqlite3.Connection, domain: str, role: str) -> str | None:
     row = conn.execute("SELECT sha FROM census WHERE domain = ? AND role = ? LIMIT 1", (domain, role)).fetchone()
     return row["sha"] if row else None
@@ -353,3 +368,110 @@ async def unpublish(gw: Gateway, rows: list[CensusRow]) -> int:
     tried; returns how many were withdrawn."""
     return sum([await _upsert(gw, r.name, r.domain, r.role, r.flag, r.clause, r.severity, r.has_opt_out,
                               public=False) for r in rows])
+
+
+# --- Running the census ----------------------------------------------------------------------------
+
+ROLE_WORDS = {"terms": ("terms", "agreement"), "privacy": ("privacy",)}
+
+
+def looks_like(role: str, text: str) -> bool:
+    """Whether a page is plausibly the document: long enough, and saying what it is at least three times.
+    A cookie wall, a login page or an error page served as a success fails this and is never graded."""
+    lowered = text.lower()
+    return len(text) >= MIN_PAGE_CHARS and sum(lowered.count(w) for w in ROLE_WORDS[role]) >= 3
+
+
+async def read_page(cl: Clients, url: str) -> str:
+    """A census page as text. The census never uses the Scout."""
+    return await agent.page_text(cl, url, may_scout=lambda: False)
+
+
+class RunSummary(BaseModel):
+    graded: int = 0
+    unchanged: int = 0
+    failed: list[str] = []
+    published: int = 0
+
+
+async def _readable(cl: Clients, role: str, url: str) -> str | None:
+    """The page's text when it can be read and looks like the document; otherwise None."""
+    try:
+        text = await read_page(cl, url)
+    except Exception as exc:  # noqa: BLE001 — an unreadable page is a failed document, not a stopped run
+        log.info("census read of a %s page failed: %s", role, type(exc).__name__)
+        return None
+    return text if looks_like(role, text) else None
+
+
+async def _locate(cl: Clients, seed: Seed, role: str, url: str) -> tuple[str, str] | None:
+    """The URL and text to grade: the seed's own page, or for the terms, the page a search finds instead."""
+    text = await _readable(cl, role, url)
+    if text is not None:
+        return url, text
+    if role != "terms":
+        return None
+    found = await discover.find_terms_url(seed.name, cl)
+    if not found or found == url:
+        return None
+    text = await _readable(cl, role, found)
+    return (found, text) if text is not None else None
+
+
+def _located(rows: list[CensusRow]) -> list[CensusRow]:
+    return [r for r in rows if r.clause is not None and r.severity is not None]
+
+
+async def _document(conn: sqlite3.Connection, cl: Clients, seed: Seed, role: str, url: str,
+                    summary: RunSummary) -> None:
+    """Read, check, grade, store and publish one document. Its rows stay under the seed's own key even
+    when its text came from another address."""
+    found = await _locate(cl, seed, role, url)
+    if found is None:
+        summary.failed.append(f"{seed.name} ({role})")
+        return
+    url, text = found
+    domain, digest = site(seed.terms), sha(text)
+    if graded_sha(conn, domain, role) == digest:
+        summary.unchanged += 1
+        return
+    grades = await grade(cl.ai, seed.name, role, text)
+    before = _located(stored(conn, domain, role))
+    save(conn, seed, role, url, digest, grades)
+    summary.graded += 1
+    if cl.pinecone is None:
+        return
+    summary.published += await publish(cl.pinecone, seed.name, domain, role, grades)
+    now = {g.flag for g in grades if g.clause is not None and g.severity is not None}
+    gone = [r for r in before if r.flag not in now]
+    if gone and await unpublish(cl.pinecone, gone) < len(gone):
+        log.warning("census could not withdraw every %s clause that is gone", role)
+
+
+async def run(conn: sqlite3.Connection, cl: Clients, seeds: Sequence[Seed], *,
+              notify: Callable[[str], Awaitable[None]] | None = None) -> RunSummary:
+    """Grade the first MAX_SERVICES seeds, CONCURRENCY services at a time: terms first, then privacy.
+    A document that fails is listed and never stops the run; progress is reported every PROGRESS_EVERY."""
+    chosen = tuple(seeds)[:MAX_SERVICES]
+    summary, gate, done = RunSummary(), asyncio.Semaphore(CONCURRENCY), 0
+
+    async def one(seed: Seed) -> None:
+        nonlocal done
+        async with gate:
+            for role, url in (("terms", seed.terms), ("privacy", seed.privacy)):
+                if not url:
+                    continue
+                try:
+                    await _document(conn, cl, seed, role, url, summary)
+                except Exception as exc:  # noqa: BLE001 — one document never stops the run
+                    log.warning("census of %s (%s) failed: %s", seed.name, role, type(exc).__name__)
+                    summary.failed.append(f"{seed.name} ({role})")
+        done += 1
+        if notify is not None and done % PROGRESS_EVERY == 0:
+            try:
+                await notify(f"Census: {done} of {len(chosen)} services done…")
+            except Exception as exc:  # noqa: BLE001 — a lost progress line never stops the run
+                log.warning("census progress report failed: %s", type(exc).__name__)
+
+    await asyncio.gather(*(one(seed) for seed in chosen))
+    return summary
